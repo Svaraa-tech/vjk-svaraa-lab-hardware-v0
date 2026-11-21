@@ -15,6 +15,8 @@ import {
   featureSvaraas,
   type FeatureItem,
 } from "../data/featureList";
+import { PRIORITY_LABEL, PRIORITY_ORDER } from "../data/featurePriority";
+import { HW_CAP } from "../data/hwCapabilities";
 
 const MARGIN = 14;
 const PAGE_W = 210;
@@ -164,12 +166,15 @@ function writeFeatures(s: DocState) {
   );
   para(
     s,
-    `${FEATURE_LIST.length} features and ${subCount} sub-features for elder care on svaraa.ai. Wearers ↔ caretakers/guardians are many-to-many. Each feature lists primary Svaraa, cross-links, actors, maturity, hardware IDs, and sub-features.`,
+    `${FEATURE_LIST.length} features and ${subCount} sub-features for elder care on svaraa.ai. Wearers ↔ caretakers/guardians are many-to-many. Each feature lists priority (P0 must-have … P3 exploratory, or flagged not needed), primary Svaraa, cross-links, actors, maturity, required pendant hardware, and sub-features.`,
     9,
   );
 
   for (const pillar of PILLAR_ORDER) {
-    const feats = FEATURE_LIST.filter((f) => f.pillar === pillar);
+    const feats = FEATURE_LIST.filter((f) => f.pillar === pillar).sort(
+      (a, b) =>
+        PRIORITY_ORDER.indexOf(a.priority) - PRIORITY_ORDER.indexOf(b.priority),
+    );
     if (!feats.length) continue;
     const meta = PILLAR_META[pillar];
     subheading(
@@ -187,7 +192,11 @@ function writeFeature(s: DocState, f: FeatureItem) {
   s.doc.setFont("helvetica", "bold");
   s.doc.setFontSize(10);
   s.doc.setTextColor(20, 40, 80);
-  s.doc.text(`${f.id}  ${f.name}`, MARGIN, s.y);
+  s.doc.text(
+    `[${f.priority === "CUT" ? "FLAG: NOT NEEDED" : f.priority}]  ${f.id}  ${f.name}`,
+    MARGIN,
+    s.y,
+  );
   s.y += 5;
 
   const svaraas = featureSvaraas(f)
@@ -218,7 +227,16 @@ function writeFeature(s: DocState, f: FeatureItem) {
   labeled(s, "Summary", f.summary);
   labeled(s, "Why elders", f.elderWhy);
   labeled(s, "How", f.how);
-  labeled(s, "Hardware", f.hardware.join(", "));
+  labeled(s, PRIORITY_LABEL[f.priority], f.priorityWhy);
+  const hw = [
+    ...f.needs.map((c) => `${HW_CAP[c].label} (${HW_CAP[c].v0Parts.join("+")})`),
+    ...f.optionalNeeds.map((c) => `${HW_CAP[c].label} (optional)`),
+  ];
+  labeled(
+    s,
+    "Pendant hardware",
+    hw.length ? hw.join(", ") : "None on pendant — phone app / cloud only",
+  );
   if (f.tags?.length) labeled(s, "Tags", f.tags.join(", "));
 
   if (f.subFeatures?.length) {
@@ -232,8 +250,8 @@ function writeFeature(s: DocState, f: FeatureItem) {
       const who = sub.actors?.map((a) => ACTOR_LABEL[a]).join(" · ");
       labeled(
         s,
-        sub.id,
-        `${sub.name} — ${sub.summary}${who ? ` [${who}]` : ""}`,
+        `${sub.id}${sub.priority ? ` [${sub.priority}]` : ""}`,
+        `${sub.name} —${sub.summary}${who ? ` [${who}]` : ""}`,
         8,
       );
     }

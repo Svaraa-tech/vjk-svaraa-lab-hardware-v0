@@ -37,6 +37,8 @@ test-results/
 /tmp/
 tests/host/svaraa_test_core
 tests/host/svaraa_test_hal
+tests/host/svaraa_test_pendant
+tests/host/*.exe
 evidence/**/baseline_rerun/.venv/
 evidence/**/**/svaraa_test_core
 evidence/**/**/svaraa_test_hal

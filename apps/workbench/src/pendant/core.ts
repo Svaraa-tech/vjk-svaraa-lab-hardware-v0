@@ -1,0 +1,120 @@
+/**
+ * Typed wrapper around the pendant firmware core compiled to WebAssembly.
+ * Every behaviour (SOS, falls, reminders, LEDs, BLE bytes) comes from the C++ in firmware/pendant;
+ * this file only moves values across the boundary.
+ */
+import createPendantCore, { type PendantCoreModule } from './generated/pendant_core.mjs';
+import { fromHex } from './protocol';
+
+export type Rgb = [number, number, number];
+
+export type PendantState = {
+  now_ms: number;
+  fw: string;
+  phase: 'ready' | 'prealert' | 'pending' | 'server_accepted' | 'human_ack' | 'resolved';
+  mode: 'live' | 'drill';
+  countdown_ms?: number;
+  ack_by: string;
+  face: { anim: number; px: Rgb[] };
+  buzzer: boolean;
+  hold_progress: number;
+  privacy: boolean;
+  battery: number | null;
+  charging: boolean;
+  link: { connected: boolean; ready: boolean; mtu: number };
+  utc_known: boolean;
+  utc_ms?: number;
+  voice: 'idle' | 'listening' | 'speaking';
+  fall_detector: string;
+  playing: { track_id: string; title: string; paused: boolean } | null;
+  reminders: Array<{
+    reminder_id: string;
+    text: string;
+    due_at: number;
+    next_at: number;
+    attempts: number;
+    repeat: boolean;
+    state: 'waiting' | 'ringing' | 'done';
+  }>;
+  outbox: Array<{ kind: string; event_id: string; sent: boolean; bytes: number }>;
+  library: Array<{ track_id: string; title: string }>;
+};
+
+export type Effect = { type: string; id: string; text: string };
+export type Drained = { packets: Array<{ ch: number; data: Uint8Array }>; effects: Effect[]; log: string[] };
+
+export const FACE_ANIM = ['solid', 'pulse', 'blink', 'breathe', 'countdown'] as const;
+
+export class PendantCore {
+  private constructor(
+    private readonly m: PendantCoreModule,
+    private readonly fns: Record<string, (...a: unknown[]) => unknown>,
+  ) {}
+
+  static async load(): Promise<PendantCore> {
+    const m = await createPendantCore();
+    const w = (name: string, ret: 'string' | 'number' | null, args: Array<'string' | 'number'>) =>
+      m.cwrap(name, ret, args);
+    const fns = {
+      init: w('pd_init', null, ['number', 'string', 'number', 'number']),
+      tick: w('pd_tick', null, ['number']),
+      button: w('pd_button', null, ['number', 'number']),
+      privacy: w('pd_privacy', null, ['number', 'number']),
+      accel: w('pd_accel', null, ['number', 'number', 'number', 'number']),
+      altitude: w('pd_altitude', null, ['number']),
+      battery: w('pd_battery', null, ['number', 'number', 'number']),
+      link: w('pd_link', null, ['number', 'number']),
+      write: w('pd_ble_write', null, ['number', 'number', 'number', 'number']),
+      voiceEnd: w('pd_voice_end', null, ['number', 'number']),
+      state: w('pd_state', 'string', ['number']),
+      drain: w('pd_drain', 'string', []),
+    };
+    return new PendantCore(m, fns);
+  }
+
+  init(seed: number, deviceId: string, now: number, buttonDown = false) {
+    this.fns.init(seed, deviceId, now, buttonDown ? 1 : 0);
+  }
+  tick(now: number) {
+    this.fns.tick(now);
+  }
+  button(down: boolean, now: number) {
+    this.fns.button(down ? 1 : 0, now);
+  }
+  privacy(on: boolean, now: number) {
+    this.fns.privacy(on ? 1 : 0, now);
+  }
+  accel(x: number, y: number, z: number, now: number) {
+    this.fns.accel(x, y, z, now);
+  }
+  altitude(m: number) {
+    this.fns.altitude(m);
+  }
+  battery(pct: number, charging: boolean, now: number) {
+    this.fns.battery(pct, charging ? 1 : 0, now);
+  }
+  link(up: boolean, now: number) {
+    this.fns.link(up ? 1 : 0, now);
+  }
+  voiceEnd(frames: number, now: number) {
+    this.fns.voiceEnd(frames, now);
+  }
+  /** Phone -> pendant write on a characteristic. */
+  write(channel: number, data: Uint8Array, now: number) {
+    const p = this.m._malloc(data.length);
+    this.m.HEAPU8.set(data, p);
+    this.fns.write(channel, p, data.length, now);
+    this.m._free(p);
+  }
+  state(now: number): PendantState {
+    return JSON.parse(this.fns.state(now) as string) as PendantState;
+  }
+  drain(): Drained {
+    const raw = JSON.parse(this.fns.drain() as string) as {
+      packets: Array<{ ch: number; hex: string }>;
+      effects: Effect[];
+      log: string[];
+    };
+    return { ...raw, packets: raw.packets.map((p) => ({ ch: p.ch, data: fromHex(p.hex) })) };
+  }
+}

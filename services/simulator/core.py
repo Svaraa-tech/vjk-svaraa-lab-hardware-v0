@@ -1,4 +1,9 @@
-"""Python port of firmware/core/sos_core.hpp for in-process SIM (must stay aligned)."""
+"""RETIRED (2026-11-21): Python port of firmware/core/sos_core.hpp for the legacy Device Simulator tab.
+
+Do not extend. The single source of SOS logic is the C++ core, which now runs in the browser via
+WebAssembly (firmware/pendant, apps/workbench "Pendant (nRF5340)" tab) and later on the nRF5340.
+This file is removed together with the legacy tab once the new pendant covers its scenarios.
+"""
 
 from __future__ import annotations
 
