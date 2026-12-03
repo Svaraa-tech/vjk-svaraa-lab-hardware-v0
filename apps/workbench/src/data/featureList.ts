@@ -1,4 +1,6 @@
-/** Product feature backlog for Svaraa elder-care — mapped to V0 Lab hardware. */
+/** Product feature backlog for Svaraa elder-care — mapped to pendant hardware capabilities. */
+import { FEATURE_PRIORITY, PRIORITY_ORDER, type Priority } from "./featurePriority";
+import type { HwCap } from "./hwCapabilities";
 
 export type SvaraaPillar =
   | "Recite"
@@ -17,8 +19,8 @@ export type FeatureMaturity =
   | "needs_cloud"
   | "later_gated";
 
-/** Product priority for roadmap ordering within each Svaraa. */
-export type FeaturePriority = "P1" | "P2" | "P3";
+/** Team roadmap priority (from the feature/priority spreadsheet). */
+export type TeamPriority = "P1" | "P2" | "P3";
 
 /** Who the feature serves in a many-to-many care graph. */
 export type CareActor =
@@ -32,7 +34,13 @@ export type FeatureSub = {
   name: string;
   summary: string;
   actors?: CareActor[];
+  priority?: Priority;
 };
+
+type RawFeature = Omit<
+  FeatureItem,
+  "priority" | "priorityWhy" | "needs" | "optionalNeeds"
+>;
 
 export type FeatureItem = {
   id: string;
@@ -44,10 +52,16 @@ export type FeatureItem = {
   summary: string;
   elderWhy: string;
   how: string;
-  hardware: string[];
   maturity: FeatureMaturity;
-  /** P1 Must have · P2 Need to have · P3 Good to have */
-  priority: FeaturePriority;
+  /** P0–P3 or CUT — engineering assessment, see featurePriority.ts. */
+  priority: Priority;
+  priorityWhy: string;
+  /** Team roadmap priority (P1 Must · P2 Need · P3 Good to have) — Svaraa_Feature_Priority_Hardware.xlsx. */
+  teamPriority: TeamPriority;
+  /** Pendant hardware capabilities required (empty = phone/cloud only). */
+  needs: HwCap[];
+  /** Hardware that improves the feature but is not required. */
+  optionalNeeds: HwCap[];
   /**
    * Custom PCB / Svaraa Pendant microcontroller + production parts mapping.
    * Sourced from Svaraa_Feature_Priority_Hardware.xlsx (see mcuEquivalents.ts).
@@ -150,25 +164,28 @@ export const MATURITY_BADGE: Record<FeatureMaturity, string> = {
   later_gated: "Later / gated",
 };
 
-export const PRIORITY_LABEL: Record<FeaturePriority, string> = {
+export const TEAM_PRIORITY_LABEL: Record<TeamPriority, string> = {
   P1: "P1 · Must have",
   P2: "P2 · Need to have",
   P3: "P3 · Good to have",
 };
 
-export const PRIORITY_BADGE: Record<FeaturePriority, string> = {
-  P1: "P1 Must",
-  P2: "P2 Need",
-  P3: "P3 Nice",
+export const TEAM_PRIORITY_BADGE: Record<TeamPriority, string> = {
+  P1: "Team P1",
+  P2: "Team P2",
+  P3: "Team P3",
 };
 
-export const PRIORITY_ORDER: FeaturePriority[] = ["P1", "P2", "P3"];
+export const TEAM_PRIORITY_ORDER: TeamPriority[] = ["P1", "P2", "P3"];
 
-/** Sort key: P1→P2→P3, then stable by id. */
+/** Sort key: assessment priority (P0→CUT), then team priority (P1→P3), then id. */
 export function compareFeaturePriority(a: FeatureItem, b: FeatureItem): number {
   const pa = PRIORITY_ORDER.indexOf(a.priority);
   const pb = PRIORITY_ORDER.indexOf(b.priority);
   if (pa !== pb) return pa - pb;
+  const ta = TEAM_PRIORITY_ORDER.indexOf(a.teamPriority);
+  const tb = TEAM_PRIORITY_ORDER.indexOf(b.teamPriority);
+  if (ta !== tb) return ta - tb;
   return a.id.localeCompare(b.id);
 }
 
@@ -176,7 +193,7 @@ function actors(...a: CareActor[]): CareActor[] {
   return a;
 }
 
-export const FEATURE_LIST: FeatureItem[] = [
+const RAW_FEATURES: RawFeature[] = [
   // ─── RECITE ─────────────────────────────────────────────
   {
     id: "RC-01",
@@ -186,9 +203,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Wearer says a wake phrase or short command; pendant plays the preferred prayer playlist.",
     elderWhy: "Dawn ritual without finding a phone or remembering an app path.",
     how: "INMP441 capture → BLE/phone ASR or on-device keyword → MAX98357 playback of cached audio.",
-    hardware: ["B01", "B06", "B07", "B08"],
     maturity: "needs_phone",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("wearer"),
     subFeatures: [
       {
@@ -214,9 +230,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Hindi, Tamil, English (and more) prayer packs selected by family once; wearer never configures.",
     elderWhy: "Familiar language and cadence reduce friction and anxiety.",
     how: "Preferences stored on phone/cloud; pendant only receives playlist IDs + cached clips.",
-    hardware: ["B01"],
     maturity: "needs_cloud",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("wearer"),
     tags: ["i18n"],
   },
@@ -228,9 +243,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Scheduled soft start of prayer/ambient at set times with optional haptic nudge.",
     elderWhy: "Anchors the day when memory for clocks is unreliable.",
     how: "Phone schedules offline reminder; buzzer/haptic + speaker at fire time.",
-    hardware: ["B01", "B07", "B08", "B11", "B12"],
     maturity: "needs_phone",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("wearer"),
     tags: ["schedule"],
   },
@@ -242,9 +256,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Rain, tanpura drone, soft instrumentals — looped at low volume for restlessness.",
     elderWhy: "Non-verbal comfort for evenings and hospital waiting.",
     how: "Cached loops on phone; pendant plays via I2S amp; px0 soft warm status.",
-    hardware: ["B07", "B08", "B09"],
     maturity: "needs_phone",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("wearer"),
     tags: ["audio"],
   },
@@ -256,9 +269,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Wearer says ‘softer’ / ‘louder’; family can cap max volume remotely.",
     elderWhy: "Avoids startling elders with sudden loud playback.",
     how: "Command over BLE; amp gain table; status LED confirms change.",
-    hardware: ["B01", "B07", "B09"],
     maturity: "needs_phone",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("wearer"),
   },
   {
@@ -268,9 +280,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Voice or single-tap gestures skip or rewind within a track.",
     elderWhy: "Missed a line of mantra without restarting the whole track.",
     how: "Phone seeks in stream; pendant confirms with short haptic.",
-    hardware: ["B11", "B07"],
     maturity: "needs_phone",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("wearer"),
   },
   {
@@ -281,9 +292,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Last N hours of selected prayers cached so Recite works when the phone is in another room.",
     elderWhy: "Ritual must not depend on Wi-Fi quality at 5 a.m.",
     how: "BLE push of audio blobs when docked/charging; local playlist on phone or future SPI flash.",
-    hardware: ["B01", "B07", "B08"],
     maturity: "product_path",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("wearer"),
     tags: ["offline"],
   },
@@ -295,9 +305,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Seasonal content (Diwali, Navaratri, Ramadan, Christmas) auto-surfaced by calendar.",
     elderWhy: "Keeps cultural rhythm without family having to queue tracks daily.",
     how: "Cloud calendar → phone packs → Recite playlist swap.",
-    hardware: ["B01"],
     maturity: "needs_cloud",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("wearer"),
   },
   {
@@ -308,9 +317,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Adult children upload Amma’s favourite bhajan once; pendant only plays that set.",
     elderWhy: "Trust: no algorithm surprise, only known voices and songs.",
     how: "Family app upload + review; device receives signed playlist.",
-    hardware: ["B01", "B07"],
     maturity: "needs_cloud",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("wearer"),
   },
   {
@@ -322,9 +330,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "SOS always overrides prayer audio; prayer resumes only after resolve.",
     elderWhy: "Safety must never compete with devotion for the speaker.",
     how: "Firmware audio mux: alarm path owns amp; Recite paused in Pending+.",
-    hardware: ["B07", "B12", "B09"],
     maturity: "v0_bench",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("wearer"),
     tags: ["safety"],
   },
@@ -335,9 +342,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Gradual volume fade and warmer pixel hue before sleep.",
     elderWhy: "Signals night without a screen clock.",
     how: "Timed fade curve on amp + px bank.",
-    hardware: ["B07", "B09"],
     maturity: "product_path",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("wearer"),
   },
   {
@@ -348,9 +354,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Pendant plays a line, pauses for wearer to recite along, then continues.",
     elderWhy: "Active participation for cognition and devotion.",
     how: "VAD on mic to detect pause end; playback resume.",
-    hardware: ["B06", "B07", "B08"],
     maturity: "needs_phone",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("wearer"),
   },
 
@@ -363,9 +368,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Ask for weather, a story, or ‘call beta’ in conversational speech.",
     elderWhy: "No menus — speech is the interface.",
     how: "I2S mic → phone ASR/LLM → TTS → amp; Nicla wake optional.",
-    hardware: ["B01", "B02", "B06", "B07", "B08"],
     maturity: "needs_phone",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("wearer", "guardian"),
     tags: ["voice", "llm"],
   },
@@ -377,9 +381,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Knows name, language, recent reminders, and open SOS state when answering.",
     elderWhy: "Avoids cold, generic chatbot tone that elders abandon.",
     how: "Phone/cloud session context; pendant streams short turns only.",
-    hardware: ["B01", "B06"],
     maturity: "needs_cloud",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("wearer", "guardian"),
   },
   {
@@ -390,9 +393,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "‘Shall I remind you at 8 for BP medicine?’ — wearer says yes/no.",
     elderWhy: "Agency: Svaraa suggests, never silently schedules critical care.",
     how: "LLM proposes; local confirm via voice or button; then Remind create.",
-    hardware: ["B06", "B13"],
     maturity: "needs_cloud",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("wearer", "guardian"),
   },
   {
@@ -403,9 +405,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Nicla Voice + NDP-class wake so Nano isn’t always streaming ambient audio.",
     elderWhy: "Privacy and battery while remaining responsive.",
     how: "Nicla private I2C wake event → Nano opens conversational mic window.",
-    hardware: ["B02", "B01", "B06"],
     maturity: "product_path",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("wearer", "guardian"),
     tags: ["privacy", "wake"],
   },
@@ -416,9 +417,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Wearer can interrupt TTS mid-sentence with a new ask.",
     elderWhy: "Natural dialogue; elders don’t wait politely for robots.",
     how: "Full-duplex-ish: mic VAD cancels playback path.",
-    hardware: ["B06", "B07"],
     maturity: "needs_phone",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("wearer", "guardian"),
   },
   {
@@ -430,9 +430,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "‘Tell my daughter I’m fine’ drafts a family-app message for confirmation.",
     elderWhy: "Reduces ‘I’m bothering them’ friction for simple check-ins.",
     how: "Intent → family notification draft → wearer confirm.",
-    hardware: ["B01", "B06"],
     maturity: "needs_cloud",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("wearer", "guardian"),
   },
   {
@@ -443,9 +442,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Night before appointment: practice questions and symptom summary aloud.",
     elderWhy: "Anxiety drops when they’ve rehearsed what to say.",
     how: "Recall pulls appointment; Respond coaches; Repository can save notes.",
-    hardware: ["B06", "B07"],
     maturity: "needs_cloud",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("wearer", "guardian"),
   },
   {
@@ -455,9 +453,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Slower TTS, higher clarity EQ, optional haptic word boundaries.",
     elderWhy: "Hearing loss is common; speed is a accessibility feature.",
     how: "TTS profile + amp EQ; haptic ticks optional.",
-    hardware: ["B07", "B11"],
     maturity: "needs_phone",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("wearer", "guardian"),
     tags: ["a11y"],
   },
@@ -469,9 +466,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "After bedtime, responses are shorter, quieter, and haptic-first.",
     elderWhy: "Doesn’t wake a spouse or night ward.",
     how: "Schedule gate on Respond volume + length policy.",
-    hardware: ["B07", "B11", "B09"],
     maturity: "product_path",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("wearer", "guardian"),
   },
   {
@@ -482,9 +478,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "When phone unreachable: local phrases for time, battery, ‘call family via SOS’. ",
     elderWhy: "Something useful still answers when cloud is gone.",
     how: "On-device intent table + canned TTS clips.",
-    hardware: ["B01", "B07"],
     maturity: "product_path",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("wearer", "guardian"),
     tags: ["offline"],
   },
@@ -495,9 +490,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Mix Hindi/English/Tamil in one utterance; reply in preferred mix.",
     elderWhy: "Real family speech is code-switched — product must match.",
     how: "ASR multilingual model; language preference bias.",
-    hardware: ["B06"],
     maturity: "needs_cloud",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("wearer", "guardian"),
     tags: ["i18n"],
   },
@@ -508,9 +502,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Spoken catalogue of the 7 Svaraas at a gentle pace.",
     elderWhy: "Onboarding without a manual.",
     how: "Scripted Respond flow with examples that launch other pillars.",
-    hardware: ["B07", "B08"],
     maturity: "needs_phone",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("wearer", "guardian"),
   },
   {
@@ -521,9 +514,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Detect frustration/confusion cues and slow down; never diagnose mood disorders.",
     elderWhy: "Warmth without medical overclaim.",
     how: "Prosody features on phone; response policy — not a clinical label.",
-    hardware: ["B06"],
     maturity: "needs_cloud",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("wearer", "guardian"),
     tags: ["ethics"],
   },
@@ -535,9 +527,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "When multiple elders share a home, Respond binds to enrolled voice prints.",
     elderWhy: "Wrong person’s meds reminder is dangerous.",
     how: "Voice enrollment on phone; reject unknown speakers for care actions.",
-    hardware: ["B06"],
     maturity: "needs_cloud",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("wearer", "guardian"),
     tags: ["safety"],
   },
@@ -551,9 +542,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "At dose time: name, strength, and instruction spoken on the pendant.",
     elderWhy: "Pill boxes alone don’t speak when attention drifts.",
     how: "Scheduler on phone; offline fire via BLE/local clock; amp + haptic.",
-    hardware: ["B01", "B07", "B08", "B11", "B12"],
     maturity: "needs_phone",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["meds"],
   },
@@ -564,9 +554,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "‘Taken’, ‘remind in 10’, or ‘skip today’ with confirmation tone.",
     elderWhy: "Closes the loop without opening an app.",
     how: "Short ASR window after prompt; logs to family app.",
-    hardware: ["B06", "B07", "B11"],
     maturity: "needs_phone",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["meds"],
   },
@@ -578,9 +567,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "If no ack, escalate: louder prompt → family nudge → optional care note.",
     elderWhy: "Critical doses can’t be a single soft chime.",
     how: "Escalation policy engine; never auto-SOS for missed pill alone.",
-    hardware: ["B12", "B11", "B09"],
     maturity: "needs_cloud",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["meds", "safety"],
   },
@@ -591,9 +579,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Gentle ‘have some water’ prompts spaced through the day.",
     elderWhy: "Dehydration is common and under-noticed.",
     how: "Soft haptic + short spoken line; family can tune frequency.",
-    hardware: ["B11", "B07"],
     maturity: "needs_phone",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("both_ends"),
   },
   {
@@ -603,9 +590,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Day-before and hour-before spoken prep for clinic visits.",
     elderWhy: "Missed appointments cascade into health risk and family stress.",
     how: "Calendar sync → Remind instances with travel buffer.",
-    hardware: ["B07", "B11"],
     maturity: "needs_cloud",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("both_ends"),
   },
   {
@@ -616,9 +602,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Reminders continue when phone is out of BLE range (cached schedule).",
     elderWhy: "Core promise on svaraa.ai — works without another screen.",
     how: "Push next 24–72h schedule to device RTC; local fire + deferred sync.",
-    hardware: ["B01", "B07", "B12", "B11"],
     maturity: "product_path",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["offline"],
   },
@@ -629,9 +614,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Family creates ‘call the bank’, ‘water plants’, ‘physiotherapy’.",
     elderWhy: "Life isn’t only pills — routines keep independence.",
     how: "Family app CRUD; device receives signed reminder objects.",
-    hardware: ["B01"],
     maturity: "needs_cloud",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("both_ends"),
   },
   {
@@ -642,9 +626,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "At namaz/puja time, offer Recite start with one-word confirm.",
     elderWhy: "Devotion and routine reinforce each other.",
     how: "Remind fires → optional Recite launch.",
-    hardware: ["B07", "B06"],
     maturity: "needs_phone",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("both_ends"),
   },
   {
@@ -655,9 +638,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Ask wearer to speak today’s reading; store as self-report — not a medical sensor claim.",
     elderWhy: "Encourages logging without buying a clinical meter into the pendant.",
     how: "Voice capture → structured note in Repository; family sees trend.",
-    hardware: ["B06"],
     maturity: "needs_cloud",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("both_ends"),
     tags: ["ethics", "non-clinical"],
   },
@@ -668,9 +650,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Green flicker when a reminder is acknowledged — no sound needed.",
     elderWhy: "Works in temples, libraries, shared rooms.",
     how: "px bank short green pulse on ack.",
-    hardware: ["B09", "B10"],
     maturity: "v0_bench",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("both_ends"),
   },
   {
@@ -680,9 +661,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Family flips travel mode; reminders shift with destination TZ.",
     elderWhy: "Pilgrimage and visiting kids abroad break fixed clocks.",
     how: "Cloud TZ update; device reschedules local queue.",
-    hardware: ["B01"],
     maturity: "needs_cloud",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("both_ends"),
   },
   {
@@ -693,9 +673,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "If ‘taken’ logged twice in window, warn gently instead of silent accept.",
     elderWhy: "Double dosing is a top medication error.",
     how: "Local + cloud dose window policy.",
-    hardware: ["B01", "B07"],
     maturity: "needs_cloud",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["meds", "safety"],
   },
@@ -706,9 +685,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "When days-of-supply runs low, remind wearer and ping family.",
     elderWhy: "Running out mid-week is a common failure mode.",
     how: "Inventory field on med object; Remind + family notification.",
-    hardware: ["B01"],
     maturity: "needs_cloud",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     tags: ["meds"],
   },
@@ -719,9 +697,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Limit consecutive snoozes; then require voice confirm or family note.",
     elderWhy: "Endless snooze ≈ missed care.",
     how: "Policy counter on reminder instance.",
-    hardware: ["B01"],
     maturity: "needs_cloud",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("both_ends"),
   },
 
@@ -734,9 +711,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Hold S1 ≥2 s to enter SOS; held-at-boot must release before arming.",
     elderWhy: "One intentional gesture — no app gymnastics in crisis.",
     how: "Debounce ~20 ms; qualify; phase machine Pending → server → ACK.",
-    hardware: ["B13", "B01", "B09", "B12", "B11"],
     maturity: "v0_bench",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("care_circle", "wearer"),
     tags: ["sos", "safety"],
   },
@@ -748,9 +724,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "During alarm, all five logical pixels solid red with independent buzzer/haptic.",
     elderWhy: "Nearby people see/hear distress even if phone is silent.",
     how: "Firmware SOS palette; buzzer path survives assistant failure.",
-    hardware: ["B09", "B10", "B12", "B11"],
     maturity: "v0_bench",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("care_circle", "wearer"),
     tags: ["sos"],
   },
@@ -763,9 +738,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Alert contacts in turn until someone responds ‘I’m on it’.",
     elderWhy: "Nobody is left hoping a single busy child saw one push.",
     how: "Cloud incident + ordered contact graph; ACK is human not ATT.",
-    hardware: ["B01"],
     maturity: "needs_cloud",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("care_circle", "wearer"),
     tags: ["sos", "family"],
   },
@@ -777,9 +751,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Motion anomaly → spoken ‘Are you OK?’ with cancel window before SOS.",
     elderWhy: "Reduces false alarms while catching silent falls.",
     how: "Nicla IMU heuristics → prealert amber → escalate or cancel.",
-    hardware: ["B02", "B09", "B07", "B13"],
     maturity: "product_path",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("care_circle", "wearer"),
     tags: ["fall", "sos"],
   },
@@ -791,9 +764,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Attach GNSS fix when available; never block SOS waiting for a fix.",
     elderWhy: "Families need ‘where’ but delay kills.",
     how: "MAX-M10S best-effort; payload location.source may be none.",
-    hardware: ["B04", "B05", "B01"],
     maturity: "product_path",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("care_circle", "wearer"),
     tags: ["gnss", "sos"],
   },
@@ -805,9 +777,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Pendant goes all-green on HumanAck; spoken ‘Help is coming’.",
     elderWhy: "Wearer needs felt proof that someone knows.",
     how: "authenticated_return → pixel/buzzer state machine.",
-    hardware: ["B09", "B07", "B11"],
     maturity: "needs_phone",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("care_circle", "wearer"),
     tags: ["sos"],
   },
@@ -819,9 +790,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "False alarm cancel never deletes a delivered incident; resolve is explicit.",
     elderWhy: "Auditability for families and future care teams.",
     how: "BLE/cloud incident APIs per integration guide.",
-    hardware: ["B01"],
     maturity: "needs_cloud",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("care_circle", "wearer"),
     tags: ["sos"],
   },
@@ -832,9 +802,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Family-initiated drill mode with clear ‘this is practice’ audio.",
     elderWhy: "Muscle memory without terrifying neighbours.",
     how: "drill_id in DeviceEvent; distinct pixel pattern.",
-    hardware: ["B09", "B12", "B07"],
     maturity: "needs_cloud",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("care_circle", "wearer"),
   },
   {
@@ -845,9 +814,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "nRF9151 path for SOS when phone BLE is unavailable — no voice-call promise.",
     elderWhy: "Walks without the phone still need a lifeline.",
     how: "UART/power-qualified modem; data incident uplink + SIM.",
-    hardware: ["B29", "B01"],
     maturity: "later_gated",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("care_circle", "wearer"),
     tags: ["cellular", "sos"],
   },
@@ -859,9 +827,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "24/7 human response layer on top of family circle for subscribed plans.",
     elderWhy: "When family is unreachable across time zones.",
     how: "Cloud routing policy; pendant UX identical — backend differs.",
-    hardware: ["B01"],
     maturity: "needs_cloud",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("care_circle", "wearer"),
     tags: ["family"],
   },
@@ -873,9 +840,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "BMP390 trend as weak signal for stairs/elevator context around falls.",
     elderWhy: "Extra context for caregivers reviewing an incident.",
     how: "Pressure samples attached to incident extras — not a fall detector alone.",
-    hardware: ["B03"],
     maturity: "product_path",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("care_circle", "wearer"),
     tags: ["sensors"],
   },
@@ -887,9 +853,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Short post-trigger ambient buffer for caregivers — only with prior consent.",
     elderWhy: "Helps understand ‘I fell in the bathroom’ vs false press.",
     how: "Ring buffer on phone; consent flag; encrypted upload.",
-    hardware: ["B06"],
     maturity: "needs_cloud",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("care_circle", "wearer"),
     tags: ["privacy", "ethics"],
   },
@@ -900,9 +865,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "First valid ACK wins; others see ‘already handled by…’.",
     elderWhy: "Stops duplicate ambulance calls and family confusion.",
     how: "Incident revision + ack authority rules.",
-    hardware: ["B01"],
     maturity: "needs_cloud",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("care_circle", "wearer"),
   },
   {
@@ -912,9 +876,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Don’t escalate fall logic if pendant isn’t worn (gated PCB).",
     elderWhy: "Drawer false alarms destroy trust.",
     how: "Supervisor / wear sensor on manufacturer PCB.",
-    hardware: ["B32"],
     maturity: "later_gated",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("care_circle", "wearer"),
   },
   {
@@ -925,9 +888,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Licensed accessory path on nRF52840 — purchase ≠ certification.",
     elderWhy: "Lost pendant under a cushion is a real failure mode.",
     how: "Independent DK bring-up; legal Find My program separately.",
-    hardware: ["B30"],
     maturity: "later_gated",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("care_circle", "wearer"),
     tags: ["find-my"],
   },
@@ -941,9 +903,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Weather, first reminder, and one family note — spoken, calm, short.",
     elderWhy: "Orients the day without a news crawl of anxiety.",
     how: "Cloud assemble → TTS → pendant; calm-mode length caps.",
-    hardware: ["B07", "B08"],
     maturity: "needs_cloud",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends"),
   },
   {
@@ -953,9 +914,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "‘You have physiotherapy at 4 and a call with Anu at 7.’",
     elderWhy: "Working memory support without a calendar UI.",
     how: "Calendar + Remind merge; spoken list with confirm.",
-    hardware: ["B07", "B06"],
     maturity: "needs_cloud",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends"),
   },
   {
@@ -966,9 +926,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Curated positive/local brief; family can block topics (crime, markets).",
     elderWhy: "Doomscrolling harms older adults with anxiety.",
     how: "Editorial filter + preference; TTS only.",
-    hardware: ["B07"],
     maturity: "needs_cloud",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("both_ends"),
     tags: ["ethics"],
   },
@@ -979,9 +938,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Briefing language independent of Recite language if needed.",
     elderWhy: "Prayer in Sanskrit/Tamil; news in Hindi — common pattern.",
     how: "Per-pillar locale settings.",
-    hardware: ["B01"],
     maturity: "needs_cloud",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["i18n"],
   },
@@ -992,9 +950,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "After a nap or outing, replay unread family notes and reminders.",
     elderWhy: "Reduces FOMO and missed care instructions.",
     how: "Unread queue on phone; spoken digest.",
-    hardware: ["B07", "B06"],
     maturity: "needs_cloud",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("both_ends"),
   },
   {
@@ -1004,9 +961,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Evening: taken / missed / snoozed spoken summary for the wearer.",
     elderWhy: "Self-awareness before family weekly report.",
     how: "Aggregate Remind logs → TTS.",
-    hardware: ["B07"],
     maturity: "needs_cloud",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     tags: ["meds"],
   },
@@ -1018,9 +974,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Gold-tier style digest: reminders adherence, SOS drills, mood notes — not vitals claims.",
     elderWhy: "Distant kids get signal without interrogating Amma daily.",
     how: "Cloud analytics → family app; optional spoken teaser on pendant.",
-    hardware: ["B01"],
     maturity: "needs_cloud",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     tags: ["family"],
   },
@@ -1031,9 +986,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "If GNSS warm, ‘clinic is about X minutes by usual route’ — soft ETA.",
     elderWhy: "Travel anxiety before visits.",
     how: "GNSS + maps on phone; spoken ETA only with consent.",
-    hardware: ["B04", "B05"],
     maturity: "needs_phone",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("both_ends"),
     tags: ["gnss"],
   },
@@ -1044,9 +998,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "‘Today is Priya’s birthday — shall I call?’",
     elderWhy: "Preserves social bonds that loneliness erodes.",
     how: "Family calendar events → Recall prompt → Respond dial intent.",
-    hardware: ["B07", "B06"],
     maturity: "needs_cloud",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("both_ends"),
   },
   {
@@ -1057,9 +1010,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Local weather + optional barometer trend as ‘joints may feel the weather’ — non-diagnostic.",
     elderWhy: "Validates felt experience without medicalising.",
     how: "BMP390 + weather API → careful copy.",
-    hardware: ["B03"],
     maturity: "needs_cloud",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("both_ends"),
     tags: ["non-clinical"],
   },
@@ -1070,9 +1022,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Hold non-urgent Recall until morning; urgent Rescue always breaks through.",
     elderWhy: "Sleep is care.",
     how: "Priority lanes in notification policy.",
-    hardware: ["B01"],
     maturity: "needs_cloud",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends"),
   },
   {
@@ -1083,9 +1034,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Family leaves a 20-second voice note; pendant plays at next idle.",
     elderWhy: "Warmth that isn’t a phone call demand.",
     how: "Family app upload → BLE audio → amp.",
-    hardware: ["B07", "B08"],
     maturity: "needs_phone",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     tags: ["family"],
   },
@@ -1100,9 +1050,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Press to capture a thought, symptom, or doctor’s advice — asks consent first.",
     elderWhy: "Memory support without always-on recording.",
     how: "Privacy latch + explicit consent prompt; mic window; encrypt upload.",
-    hardware: ["B06", "B14", "B13"],
     maturity: "needs_phone",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["privacy"],
   },
@@ -1113,9 +1062,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "After a doctor visit recording, get spoken bullet takeaways.",
     elderWhy: "Elders leave clinics unsure what was said.",
     how: "ASR + summariser; wearer reviews before save.",
-    hardware: ["B06", "B07"],
     maturity: "needs_cloud",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("both_ends"),
   },
   {
@@ -1125,9 +1073,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Nothing lands in long-term memory without wearer/family review gate.",
     elderWhy: "Dignity and GDPR/DPDP-shaped consent.",
     how: "Pending inbox in family app + pendant confirm.",
-    hardware: ["B01"],
     maturity: "needs_cloud",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["privacy", "ethics"],
   },
@@ -1139,9 +1086,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Prompted storytelling sessions (‘Tell me about your wedding’) saved as Memory.",
     elderWhy: "Legacy for grandchildren; cognitive engagement.",
     how: "Respond interview → Repository asset; Gold ‘memory keeper’.",
-    hardware: ["B06", "B07"],
     maturity: "needs_cloud",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("both_ends"),
   },
   {
@@ -1151,9 +1097,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Voice log of pain, sleep, appetite — explicitly not a diagnosis.",
     elderWhy: "Trends for family/doctor sharing on higher tiers.",
     how: "Structured prompts; tags; export PDF for visit.",
-    hardware: ["B06"],
     maturity: "needs_cloud",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     tags: ["non-clinical"],
   },
@@ -1164,9 +1109,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Diamond-style share packs of consented notes with clinicians.",
     elderWhy: "Care continuity across providers.",
     how: "Access-controlled share links; audit log.",
-    hardware: ["B01"],
     maturity: "needs_cloud",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("both_ends"),
     tags: ["family"],
   },
@@ -1178,9 +1122,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Physical privacy switch stops capture/upload; remote unmute cannot override.",
     elderWhy: "Trust is the product — hardware-enforced.",
     how: "S2 latch → firmware mic path off; status LED.",
-    hardware: ["B14", "B06", "B09"],
     maturity: "v0_bench",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["privacy"],
   },
@@ -1191,9 +1134,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Raw audio expires; summaries retained per policy wearer chose.",
     elderWhy: "Minimise sensitive speech lingering in the cloud.",
     how: "Retention jobs; pendant can wipe local buffers on privacy-on.",
-    hardware: ["B01", "B14"],
     maturity: "needs_cloud",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     tags: ["privacy"],
   },
@@ -1204,9 +1146,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Family snaps Rx; Repository links meds to Remind objects.",
     elderWhy: "Bridges paper prescriptions into spoken care.",
     how: "Phone OCR → med entities → Remind create with review.",
-    hardware: ["B01"],
     maturity: "needs_cloud",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     tags: ["meds"],
   },
@@ -1217,9 +1158,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Opt-in save of joyful calls as stories — never by default.",
     elderWhy: "Positive memories, not surveillance.",
     how: "Explicit session flag; review gate.",
-    hardware: ["B06"],
     maturity: "needs_cloud",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("both_ends"),
     tags: ["ethics"],
   },
@@ -1230,9 +1170,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Record locally when offline; sync when phone returns.",
     elderWhy: "Clinic basements kill radios.",
     how: "Phone/device buffer + encrypted sync.",
-    hardware: ["B01", "B06"],
     maturity: "product_path",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     tags: ["offline"],
   },
@@ -1243,9 +1182,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Wearer asks; spoken hits from Repository.",
     elderWhy: "Retrieval without typing.",
     how: "Cloud search → TTS results with confirm to open.",
-    hardware: ["B06", "B07"],
     maturity: "needs_cloud",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("both_ends"),
   },
 
@@ -1257,9 +1195,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Seated yoga / stretch with voice cues and optional haptic pace.",
     elderWhy: "Movement without a YouTube UI or balance risk from screens.",
     how: "Scripted audio; IMU can detect gross participation — not form scoring.",
-    hardware: ["B07", "B08", "B11", "B02"],
     maturity: "needs_phone",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("wearer", "guardian"),
     tags: ["movement"],
   },
@@ -1270,9 +1207,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Word play, memory games, number games at adjustable difficulty.",
     elderWhy: "Mental engagement that doesn’t feel like a test.",
     how: "Respond-style turns; scoring optional and private.",
-    hardware: ["B06", "B07"],
     maturity: "needs_cloud",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("wearer", "guardian"),
   },
   {
@@ -1282,9 +1218,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "No streak-shame; celebrate showing up; allow pause anytime.",
     elderWhy: "Pressure backfires for older adults.",
     how: "Copy & policy: never punish misses in UI or voice.",
-    hardware: ["B07"],
     maturity: "needs_cloud",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("wearer", "guardian"),
     tags: ["ethics"],
   },
@@ -1295,9 +1230,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Inhale/exhale cues with soft pixel breathe animation.",
     elderWhy: "Anxiety tool that’s private and screen-free.",
     how: "px bank breathe pattern + spoken pace.",
-    hardware: ["B09", "B07"],
     maturity: "product_path",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("wearer", "guardian"),
   },
   {
@@ -1307,9 +1241,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Recite ambient bed under gentle stretch cues.",
     elderWhy: "Joyful movement > clinical exercise tone.",
     how: "Audio mix of bed + coach voice.",
-    hardware: ["B07", "B08"],
     maturity: "needs_phone",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("wearer", "guardian"),
   },
   {
@@ -1319,9 +1252,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Grandchild starts a riddle session from the app; pendant plays along.",
     elderWhy: "Connection is the real cognitive benefit.",
     how: "Family app session; dual-presence prompts.",
-    hardware: ["B07", "B06"],
     maturity: "needs_cloud",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("wearer", "guardian"),
     tags: ["family"],
   },
@@ -1332,9 +1264,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Standing sequences require explicit confirm; default is seated.",
     elderWhy: "Do no harm during ‘exercise’.",
     how: "Content tags + confirm gate; IMU abort if hard impact.",
-    hardware: ["B02", "B07"],
     maturity: "needs_phone",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("wearer", "guardian"),
     tags: ["safety"],
   },
@@ -1345,9 +1276,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Recall morning brief offers optional 5-minute Riddle.",
     elderWhy: "Habit stacking with existing briefing.",
     how: "Recall → optional Riddle launch.",
-    hardware: ["B07"],
     maturity: "needs_cloud",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("wearer", "guardian"),
   },
   {
@@ -1357,9 +1287,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Extra pause after each question; repeat-on-demand.",
     elderWhy: "Cognitive load ≠ hearing load.",
     how: "TTS timing profiles; ‘again’ intent.",
-    hardware: ["B06", "B07"],
     maturity: "needs_phone",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("wearer", "guardian"),
     tags: ["a11y"],
   },
@@ -1370,9 +1299,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Optional ‘you played 3 days this week’ — never public leaderboards.",
     elderWhy: "Motivation without humiliation.",
     how: "Local counters; family sees only if shared.",
-    hardware: ["B01"],
     maturity: "needs_cloud",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("wearer", "guardian"),
   },
 
@@ -1384,9 +1312,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Primary physical control for SOS; secondary via voice.",
     elderWhy: "No screens, no apps to learn for the wearer.",
     how: "S1 qualified hold; pixels/haptic confirm.",
-    hardware: ["B13", "B09", "B11"],
     maturity: "v0_bench",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends"),
   },
   {
@@ -1397,9 +1324,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Distinct buzz patterns for press ack, reminder, SOS, privacy-on.",
     elderWhy: "Works when hearing or ambient noise fails.",
     how: "Grove motor patterns; never bare motor on GPIO.",
-    hardware: ["B11"],
     maturity: "v0_bench",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["a11y"],
   },
@@ -1411,9 +1337,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Status / recording / SOS / ACK / resolved colours readable at a glance.",
     elderWhy: "Family nearby can see state; wearer gets confirmation.",
     how: "5 logical pixels via AHCT125 level shift; indices 5–19 off.",
-    hardware: ["B09", "B10"],
     maturity: "v0_bench",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends"),
   },
   {
@@ -1423,9 +1348,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Latching privacy request stops capture; LED shows privacy-on.",
     elderWhy: "Trust: listening only when chosen.",
     how: "S2 → firmware policy; remote unmute blocked.",
-    hardware: ["B14", "B09"],
     maturity: "v0_bench",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["privacy"],
   },
@@ -1436,9 +1360,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "From paired phone, make pendant light and buzz to locate it.",
     elderWhy: "Misplaced under a cushion is common.",
     how: "BLE command → pixels + haptic; Find My network is later/gated.",
-    hardware: ["B09", "B11", "B01"],
     maturity: "needs_phone",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     tags: ["find-my"],
   },
@@ -1449,9 +1372,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Reliable fragmented GATT for SOS and authenticated returns.",
     elderWhy: "Safety features are only as good as the link.",
     how: "Service/characteristics per BLE integration guide.",
-    hardware: ["B01"],
     maturity: "needs_phone",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends"),
   },
   {
@@ -1461,9 +1383,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Events queue when offline; replay without duplicate incidents.",
     elderWhy: "Flaky networks must not create SOS storms.",
     how: "Phone queue + Idempotency-Key = event_id.",
-    hardware: ["B01"],
     maturity: "needs_phone",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["offline"],
   },
@@ -1475,9 +1396,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Nano USB / Nicla USB / EXT 5 V positives isolated; grounds common.",
     elderWhy: "Bench safety → wearable power-path discipline later.",
     how: "B24–B26 practice; LiPo path gated with engineer.",
-    hardware: ["B24", "B25", "B26", "B31"],
     maturity: "v0_bench",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends"),
   },
   {
@@ -1487,9 +1407,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Puck charge without fiddly ports — product industrial design.",
     elderWhy: "Older hands struggle with tiny USB-C daily.",
     how: "V0 uses USB data cables; product puck is industrial design + B31.",
-    hardware: ["B24", "B31"],
     maturity: "later_gated",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("both_ends"),
   },
   {
@@ -1499,9 +1418,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Kids see ‘morning OK’ / open reminders / SOS status.",
     elderWhy: "Peace of mind without hovering calls.",
     how: "Cloud presence + Reminder/SOS projections.",
-    hardware: ["B01"],
     maturity: "needs_cloud",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     tags: ["family"],
   },
@@ -1512,9 +1430,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Hindi, English, Tamil warm TTS voices (expand over time).",
     elderWhy: "Core brand promise for Indian-origin families.",
     how: "TTS packs on phone; device plays audio.",
-    hardware: ["B07", "B08"],
     maturity: "needs_phone",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["i18n"],
   },
@@ -1525,9 +1442,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Ownership pairing requires presence — not drive-by bond.",
     elderWhy: "Security for a device that can summon help.",
     how: "Pairing-session API + button confirm.",
-    hardware: ["B13", "B01"],
     maturity: "needs_phone",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["security"],
   },
@@ -1538,9 +1454,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "‘Battery low, please set me on the charger’ with haptic.",
     elderWhy: "Dead pendant = silent SOS failure.",
     how: "Fuel gauge later; V0 USB presence proxies; product B31.",
-    hardware: ["B31", "B07", "B11"],
     maturity: "later_gated",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends"),
   },
   {
@@ -1550,9 +1465,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "BMP390 + GNSS on main QT hub with pull-ups and short stubs.",
     elderWhy: "Reliable sensing underpins Rescue/Recall features.",
     how: "JH1 hub, QT cables, passives per BOM.",
-    hardware: ["B15", "B16", "B18", "B21", "B03", "B04"],
     maturity: "v0_bench",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("both_ends"),
   },
   {
@@ -1562,9 +1476,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "ESLOV→QT with V+ unused so Nicla positives stay isolated.",
     elderWhy: "Correct power architecture prevents field failures.",
     how: "B17 + JH2 segregated hub.",
-    hardware: ["B17", "B15", "B02"],
     maturity: "v0_bench",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("both_ends"),
   },
   {
@@ -1575,9 +1488,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Free/Go/Gold/Diamond unlock pillars honestly (SOS+Remind free; 7 Svaraas on Gold).",
     elderWhy: "Matches svaraa.ai commercial model families already see.",
     how: "Cloud entitlements; pendant degrades gracefully offline.",
-    hardware: ["B01"],
     maturity: "needs_cloud",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("both_ends"),
   },
   {
@@ -1587,9 +1499,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Encrypt in transit/at rest; no ad resale — product policy.",
     elderWhy: "Elder data is sensitive family data.",
     how: "TLS + device identity; privacy latch as hardware complement.",
-    hardware: ["B14", "B01"],
     maturity: "needs_cloud",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["privacy", "ethics"],
   },
@@ -1600,9 +1511,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Multimeter + optional logic analyser for I2C/I2S debug.",
     elderWhy: "Safe labs → safer wearables.",
     how: "B27/B28 on the bench before powering assemblies.",
-    hardware: ["B27", "B28", "B22", "B23"],
     maturity: "v0_bench",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("both_ends"),
   },
   {
@@ -1612,9 +1522,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Simulate SOS phases and serial flow without hardware risk.",
     elderWhy: "Team can iterate Rescue UX before PCB spins.",
     how: "Wokwi Live tab + Lab authority honesty.",
-    hardware: ["B01", "B09", "B12", "B13"],
     maturity: "v0_bench",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("both_ends"),
   },
   {
@@ -1624,9 +1533,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Different ACK powers and notification intensity per role.",
     elderWhy: "Not every contact should resolve clinical incidents.",
     how: "RBAC on incidents in cloud.",
-    hardware: ["B01"],
     maturity: "needs_cloud",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["family"],
   },
@@ -1638,9 +1546,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Optional ‘left home area’ check-in ask — never punitive tracking UI.",
     elderWhy: "Wandering risk vs dignity; opt-in only.",
     how: "Phone/GNSS geofence → Recall/Respond check-in; consent required.",
-    hardware: ["B04", "B05"],
     maturity: "needs_phone",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("both_ends"),
     tags: ["ethics", "gnss"],
   },
@@ -1651,9 +1558,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Auto haptic-first, dim pixels, suppress non-SOS audio.",
     elderWhy: "Ward etiquette and roommate sleep.",
     how: "Profile flag from family app or voice.",
-    hardware: ["B09", "B11", "B07"],
     maturity: "needs_phone",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("both_ends"),
   },
   {
@@ -1663,9 +1569,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Two pendants, shared family tree, distinct med schedules.",
     elderWhy: "Couples ageing together are the default, not the edge case.",
     how: "Device_id isolation; shared care circle.",
-    hardware: ["B01"],
     maturity: "needs_cloud",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     tags: ["family"],
   },
@@ -1676,9 +1581,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "On demand: name, blood group self-report, emergency contacts.",
     elderWhy: "First responders / neighbours need quick facts.",
     how: "Repository ICE fields → Respond/Recall read-out; SOS can attach.",
-    hardware: ["B07"],
     maturity: "needs_cloud",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     tags: ["sos"],
   },
@@ -1690,9 +1594,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "First boot: language → privacy → SOS test drill → first reminder.",
     elderWhy: "Activation is where products die for elders.",
     how: "Guided Respond/Recite/Rescue flow; family co-pilot on phone.",
-    hardware: ["B13", "B14", "B07", "B09"],
     maturity: "needs_phone",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends"),
   },
   {
@@ -1702,9 +1605,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     summary: "Companion app designed for 45–70 caregiver eyes too.",
     elderWhy: "Sandwich-generation caregivers also struggle with tiny UI.",
     how: "App design system; pendant stays screen-free.",
-    hardware: ["B01"],
     maturity: "needs_cloud",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     tags: ["a11y", "family"],
   },
@@ -1716,9 +1618,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "When cellular+Wi-Fi bad: local Recite/Remind/Respond canned + SOS via any link left.",
     elderWhy: "Monsoon and blackouts are real in target markets.",
     how: "Degraded feature matrix; honest voice status.",
-    hardware: ["B01", "B07", "B29"],
     maturity: "product_path",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     tags: ["offline"],
   },
@@ -1730,9 +1631,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "No vital-sign medical device claims; no always-on eavesdropping; SOS ≠ Find My certified by purchase.",
     elderWhy: "Trust and regulatory honesty for elder care.",
     how: "Product copy + Lab SIM honesty mirrored in Feature List maturity tags.",
-    hardware: ["B32", "B30", "B14"],
     maturity: "v0_bench",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["ethics"],
   },
@@ -1748,9 +1648,8 @@ export const FEATURE_LIST: FeatureItem[] = [
     elderWhy:
       "Real families: Amma has three kids abroad; a daughter cares for both parents plus an aunt.",
     how: "wearer_id ↔ membership ↔ guardian_id with roles, scopes, and per-link consent.",
-    hardware: ["B01"],
     maturity: "needs_cloud",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends", "care_circle"),
     subFeatures: [
       {
@@ -1792,9 +1691,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Each wearer→guardian edge has order, quiet hours, and channel (push/SMS/call).",
     elderWhy: "Night SOS should not blast every cousin equally.",
     how: "Incident fan-out walks ordered edges; first ACK wins across the circle.",
-    hardware: ["B01", "B13"],
     maturity: "needs_cloud",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("care_circle", "wearer"),
     subFeatures: [
       {
@@ -1829,9 +1727,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Guardians edit only the elders they are linked to; med schedules never cross-wearer.",
     elderWhy: "Wrong meds for the wrong parent is catastrophic.",
     how: "RBAC on reminder objects scoped by membership; device_id binding.",
-    hardware: ["B01"],
     maturity: "needs_cloud",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     subFeatures: [
       {
@@ -1867,9 +1764,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Each guardian chooses which elders appear in morning digest and at what detail.",
     elderWhy: "Sandwich caregivers drown in noise; signal must be selectable.",
     how: "Subscription prefs on membership edges; aggregate jobs fan-in per guardian.",
-    hardware: ["B01"],
     maturity: "needs_cloud",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("guardian", "both_ends"),
     subFeatures: [
       {
@@ -1896,9 +1792,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Story archive visible to daughter; only SOS+Remind to neighbour — per edge.",
     elderWhy: "Dignity: not every helper needs life-story access.",
     how: "Capability bits on membership: sos, remind, recall, repository, riddle, location.",
-    hardware: ["B01", "B14"],
     maturity: "needs_cloud",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     subFeatures: [
       {
@@ -1931,9 +1826,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Family can gift a festival pack to many elders; each wearer keeps personal favourites.",
     elderWhy: "Culture is shared; taste is personal.",
     how: "Catalog assets (shared) + wearer library (private); guardians propose, wearer accepts.",
-    hardware: ["B01", "B07"],
     maturity: "needs_cloud",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     subFeatures: [
       {
@@ -1960,9 +1854,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Wearer: ‘Tell Anu I’m fine’ targets one guardian; guardian: ‘Tell both parents dinner is at 8’.",
     elderWhy: "M:N without name addressing creates wrong-person chaos.",
     how: "Intent resolution against membership directory; confirm before send.",
-    hardware: ["B06", "B07"],
     maturity: "needs_cloud",
-    priority: "P1",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     subFeatures: [
       {
@@ -1989,9 +1882,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "A guardian co-plays riddles with one elder at a time; can switch elders mid-evening.",
     elderWhy: "Attention is scarce; sessions must bind to the right pendant.",
     how: "Session object carries wearer_id; BLE/audio routes to that device only.",
-    hardware: ["B01", "B07", "B06"],
     maturity: "needs_cloud",
-    priority: "P3",
+    teamPriority: "P3",
     actors: actors("guardian", "wearer"),
     subFeatures: [
       {
@@ -2012,9 +1904,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Primary guardian temporarily elevates another link’s SOS priority without unlinking.",
     elderWhy: "Kids travel; coverage must move without rebuilding the circle.",
     how: "Time-boxed role overlay on membership; auto-revert with notice.",
-    hardware: ["B01"],
     maturity: "needs_cloud",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("guardian", "care_circle"),
     subFeatures: [
       {
@@ -2034,9 +1925,8 @@ export const FEATURE_LIST: FeatureItem[] = [
       "Subscription attaches to wearer/pendant; guardians inherit access via links — not per-login seats alone.",
     elderWhy: "One daughter paying for both parents must stay simple.",
     how: "Entitlements on wearer; guardian UI lists entitled elders only.",
-    hardware: ["B01"],
     maturity: "needs_cloud",
-    priority: "P2",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     subFeatures: [
       {
@@ -2055,6 +1945,34 @@ export const FEATURE_LIST: FeatureItem[] = [
     tags: ["m2m", "family"],
   },
 ];
+
+/** Joins each feature with its priority + hardware assessment. Throws on gaps. */
+function withAssessment(raw: RawFeature[]): FeatureItem[] {
+  const missing = raw.filter((f) => !FEATURE_PRIORITY[f.id]).map((f) => f.id);
+  const ids = new Set(raw.map((f) => f.id));
+  const orphan = Object.keys(FEATURE_PRIORITY).filter((id) => !ids.has(id));
+  if (missing.length || orphan.length) {
+    throw new Error(
+      `featurePriority.ts out of sync — missing: ${missing.join(", ") || "none"}; unknown: ${orphan.join(", ") || "none"}`,
+    );
+  }
+  return raw.map((f) => {
+    const a = FEATURE_PRIORITY[f.id];
+    return {
+      ...f,
+      priority: a.priority,
+      priorityWhy: a.why,
+      needs: a.needs,
+      optionalNeeds: a.optional ?? [],
+      subFeatures: f.subFeatures?.map((s) => ({
+        ...s,
+        priority: a.subs?.[s.id] ?? a.priority,
+      })),
+    };
+  });
+}
+
+export const FEATURE_LIST: FeatureItem[] = withAssessment(RAW_FEATURES);
 
 export const PILLAR_ORDER: SvaraaPillar[] = [
   "Recite",

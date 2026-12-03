@@ -19,7 +19,10 @@
   ],
   "properties": {
     "schema_version": {
-      "const": "1.0"
+      "enum": [
+        "1.0",
+        "1.1"
+      ]
     },
     "event_id": {
       "type": "string",
@@ -51,7 +54,17 @@
         "device.heartbeat",
         "location.updated",
         "location.tagged",
-        "drill.step"
+        "drill.step",
+        "fall.detected",
+        "fall.dismissed",
+        "reminder.fired",
+        "reminder.responded",
+        "privacy.changed",
+        "recite.session",
+        "device.fault",
+        "device.power_off",
+        "device.power_on",
+        "voice_note.recorded"
       ]
     },
     "occurred_at": {
@@ -277,6 +290,10 @@
                   "string",
                   "null"
                 ]
+              },
+              "fall_id": {
+                "type": "string",
+                "format": "uuid"
               }
             }
           }
@@ -455,6 +472,548 @@
           }
         }
       }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "fall.detected"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "fall_id",
+              "algorithm",
+              "confidence",
+              "countdown_s",
+              "features"
+            ],
+            "properties": {
+              "fall_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "algorithm": {
+                "type": "string",
+                "maxLength": 40
+              },
+              "confidence": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "countdown_s": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 120
+              },
+              "features": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "freefall_ms",
+                  "impact_peak_g",
+                  "post_impact_still_s",
+                  "orientation_change_deg",
+                  "baro_drop_m"
+                ],
+                "properties": {
+                  "freefall_ms": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "impact_peak_g": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "post_impact_still_s": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "orientation_change_deg": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 180
+                  },
+                  "baro_drop_m": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "fall.dismissed"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "fall_id",
+              "reason"
+            ],
+            "properties": {
+              "fall_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "reason": {
+                "enum": [
+                  "wearer_ok"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "reminder.fired"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "reminder_id",
+              "due_at",
+              "attempt"
+            ],
+            "properties": {
+              "reminder_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "due_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "attempt": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 3
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "reminder.responded"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "reminder_id",
+              "due_at",
+              "response",
+              "via",
+              "attempt"
+            ],
+            "properties": {
+              "reminder_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "due_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "response": {
+                "enum": [
+                  "taken",
+                  "snoozed",
+                  "skipped",
+                  "no_response"
+                ]
+              },
+              "via": {
+                "enum": [
+                  "button",
+                  "voice",
+                  "none"
+                ]
+              },
+              "attempt": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 3
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "privacy.changed"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "state",
+              "source"
+            ],
+            "properties": {
+              "state": {
+                "enum": [
+                  "on",
+                  "off"
+                ]
+              },
+              "source": {
+                "enum": [
+                  "physical_switch"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "recite.session"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "track_id",
+              "title",
+              "duration_ms",
+              "end_reason"
+            ],
+            "properties": {
+              "track_id": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "title": {
+                "type": "string",
+                "maxLength": 200
+              },
+              "duration_ms": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "end_reason": {
+                "enum": [
+                  "wearer_stopped",
+                  "phone_stopped",
+                  "sos",
+                  "fall_check",
+                  "replaced",
+                  "completed"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "device.heartbeat"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "battery_percent",
+              "charging",
+              "worn",
+              "privacy_on",
+              "fw_version",
+              "outbox_pending",
+              "sensors"
+            ],
+            "properties": {
+              "battery_percent": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 100
+              },
+              "charging": {
+                "type": "boolean"
+              },
+              "worn": {
+                "enum": [
+                  "yes",
+                  "no",
+                  "unknown"
+                ]
+              },
+              "privacy_on": {
+                "type": "boolean"
+              },
+              "fw_version": {
+                "type": "string",
+                "maxLength": 32
+              },
+              "outbox_pending": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "fall_detector": {
+                "type": "string",
+                "maxLength": 32
+              },
+              "sensors": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "imu": {
+                    "enum": [
+                      "ok",
+                      "fault",
+                      "absent"
+                    ]
+                  },
+                  "baro": {
+                    "enum": [
+                      "ok",
+                      "fault",
+                      "absent"
+                    ]
+                  },
+                  "mic": {
+                    "enum": [
+                      "ok",
+                      "off",
+                      "fault"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "device.fault"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "detail": {
+                "type": "string",
+                "maxLength": 200
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "device.power_off"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "reason",
+              "by",
+              "battery_percent"
+            ],
+            "properties": {
+              "reason": {
+                "enum": [
+                  "ship_mode",
+                  "battery_empty"
+                ]
+              },
+              "by": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 64,
+                "description": "Who switched it off (ship_mode); null for battery_empty."
+              },
+              "battery_percent": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 100
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "device.power_on"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "reason",
+              "previous_off_reason",
+              "battery_percent"
+            ],
+            "properties": {
+              "reason": {
+                "enum": [
+                  "charger"
+                ]
+              },
+              "previous_off_reason": {
+                "enum": [
+                  "ship_mode",
+                  "battery_empty",
+                  null
+                ]
+              },
+              "battery_percent": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 100
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "voice_note.recorded"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "note_id",
+              "duration_ms",
+              "bytes",
+              "codec",
+              "sha256"
+            ],
+            "properties": {
+              "note_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "duration_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 60000
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "codec": {
+                "enum": [
+                  "ima-adpcm-16k",
+                  "opus-16k"
+                ]
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          }
+        }
+      }
     }
-  ]
+  ],
+  "description": "Device-authored event (pendant -> phone -> backend). v1.1 adds fall, reminder, privacy, recite and heartbeat payloads. BLE carries the same fields as CBOR (contracts/pendant_ble_v2.md)."
 }
