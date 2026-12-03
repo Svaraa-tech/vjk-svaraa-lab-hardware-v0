@@ -24,7 +24,7 @@ export type PendantState = {
   link: { connected: boolean; ready: boolean; mtu: number };
   utc_known: boolean;
   utc_ms?: number;
-  voice: 'idle' | 'listening' | 'speaking';
+  voice: 'idle' | 'listening' | 'speaking' | 'recording';
   fall_detector: string;
   playing: { track_id: string; title: string; paused: boolean } | null;
   reminders: Array<{
@@ -34,10 +34,19 @@ export type PendantState = {
     next_at: number;
     attempts: number;
     repeat: boolean;
+    clip: boolean;
     state: 'waiting' | 'ringing' | 'done';
   }>;
   outbox: Array<{ kind: string; event_id: string; sent: boolean; bytes: number }>;
   library: Array<{ track_id: string; title: string }>;
+  power: 'active' | 'resting' | 'powering_off' | 'off';
+  mic: { open: boolean; frames: number; level_db: number };
+  flash: {
+    total: number;
+    partitions: Array<{ name: string; size: number; used: number }>;
+    items: Array<{ id: string; kind: string; title: string; bytes: number; received: number; duration_ms: number; complete: boolean; factory: boolean }>;
+    transfers: number;
+  };
 };
 
 export type Effect = { type: string; id: string; text: string };
@@ -56,7 +65,9 @@ export class PendantCore {
     const w = (name: string, ret: 'string' | 'number' | null, args: Array<'string' | 'number'>) =>
       m.cwrap(name, ret, args);
     const fns = {
-      init: w('pd_init', null, ['number', 'string', 'number', 'number']),
+      init: w('pd_init', null, ['number', 'string', 'number', 'number', 'number']),
+      audio: w('pd_audio', null, ['number', 'number', 'number']),
+      wake: w('pd_wake_word', null, ['number']),
       tick: w('pd_tick', null, ['number']),
       button: w('pd_button', null, ['number', 'number']),
       privacy: w('pd_privacy', null, ['number', 'number']),
@@ -72,8 +83,19 @@ export class PendantCore {
     return new PendantCore(m, fns);
   }
 
-  init(seed: number, deviceId: string, now: number, buttonDown = false) {
-    this.fns.init(seed, deviceId, now, buttonDown ? 1 : 0);
+  init(seed: number, deviceId: string, now: number, buttonDown = false, flashMb = 16) {
+    this.fns.init(seed, deviceId, now, buttonDown ? 1 : 0, flashMb);
+  }
+  /** Microphone: one 20 ms frame of 16 kHz mono PCM (320 samples). */
+  audio(pcm: Int16Array, now: number) {
+    const p = this.m._malloc(pcm.byteLength);
+    this.m.HEAPU8.set(new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength), p);
+    this.fns.audio(p, pcm.length, now);
+    this.m._free(p);
+  }
+  /** The on-device wake-word detector fired. */
+  wakeWord(now: number) {
+    this.fns.wake(now);
   }
   tick(now: number) {
     this.fns.tick(now);

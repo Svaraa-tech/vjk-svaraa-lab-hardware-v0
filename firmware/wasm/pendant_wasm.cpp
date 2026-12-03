@@ -29,8 +29,9 @@ uint64_t ms(double t) { return t < 0 ? 0 : static_cast<uint64_t>(t); }
 
 extern "C" {
 
-EMSCRIPTEN_KEEPALIVE void pd_init(double seed, const char* device_id, double now, int button_down) {
-  g = std::make_unique<Pendant>(static_cast<uint64_t>(seed), device_id ? device_id : "svp-sim");
+EMSCRIPTEN_KEEPALIVE void pd_init(double seed, const char* device_id, double now, int button_down, int flash_mb) {
+  g = std::make_unique<Pendant>(static_cast<uint64_t>(seed), device_id ? device_id : "svp-sim",
+                                static_cast<uint32_t>(flash_mb > 0 ? flash_mb : 16));
   g->boot(ms(now), button_down != 0);
 }
 EMSCRIPTEN_KEEPALIVE void pd_tick(double now) { if (g) g->tick(ms(now)); }
@@ -44,6 +45,9 @@ EMSCRIPTEN_KEEPALIVE void pd_ble_write(int channel, const uint8_t* p, int n, dou
   if (g && p && n > 0) g->ble_write(static_cast<uint8_t>(channel), p, static_cast<size_t>(n), ms(now));
 }
 EMSCRIPTEN_KEEPALIVE void pd_voice_end(int frames, double now) { if (g) g->voice_end(static_cast<uint16_t>(frames), ms(now)); }
+// 16 kHz mono PCM, 320 samples (20 ms) per call.
+EMSCRIPTEN_KEEPALIVE void pd_audio(const int16_t* pcm, int n, double now) { if (g) g->audio(pcm, static_cast<size_t>(n), ms(now)); }
+EMSCRIPTEN_KEEPALIVE void pd_wake_word(double now) { if (g) g->wake_word(ms(now)); }
 
 EMSCRIPTEN_KEEPALIVE const char* pd_state(double now) {
   g_state = g ? g->state_json(ms(now)) : "{}";

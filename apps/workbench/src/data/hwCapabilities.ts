@@ -92,7 +92,7 @@ export const HW_CAP: Record<HwCap, HwCapInfo> = {
     purpose: "Hands-free listening without streaming audio all the time.",
     v0Parts: ["B02"],
     alternatives:
-      "NDP120 on Nicla (current) · ESP-SR on the S3 · skip it and use press-to-talk",
+      "Press-to-talk only (current default, no cost) · keyword model on the nRF5340 with an always-on mic (est. a few mA, to measure) · low-power detector chip such as NDP120 · mic with acoustic-activity wake. Needs \"Hey Svaraa\" recordings from elderly speakers",
     inV0Bom: true,
   },
   speaker_amp: {
@@ -129,7 +129,7 @@ export const HW_CAP: Record<HwCap, HwCapInfo> = {
     purpose: "Offline bhajans, cached reminders/TTS clips, offline event queue.",
     v0Parts: ["nRF5340 DK"],
     alternatives:
-      "nRF5340 DK's 8 MB MX25R64 QSPI flash for the bench · QSPI NOR 64–128 Mbit on the pendant PCB",
+      "nRF5340 DK's 8 MB MX25R64 QSPI flash for the bench (≈23 min of bhajans) · 128 Mbit (16 MB) QSPI NOR proposed for the pendant (≈68 min) · layout in contracts/pendant_ble_v2.md §6.2",
     inV0Bom: true,
   },
   rtc: {

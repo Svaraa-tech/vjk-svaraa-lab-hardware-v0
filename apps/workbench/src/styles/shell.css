@@ -2218,3 +2218,23 @@
 }
 
 @media (max-width: 720px) { .pd-tl-detail { padding-left: 0.4rem; } }
+
+/* Pendant: microphone, flash, power */
+.pd-mic { display: flex; flex-direction: column; gap: 0.45rem; }
+.pd-meter { height: 0.45rem; border-radius: 999px; background: color-mix(in srgb, var(--c-line) 70%, transparent); overflow: hidden; }
+.pd-meter span { display: block; height: 100%; background: var(--c-muted); transition: width 0.1s linear; }
+.pd-meter span.is-open { background: #2869ff; }
+.pd-heard { margin: 0; font-size: 0.9rem; }
+.pd-heard .pd-cap-src { display: block; }
+.pd-panel button.pd-link { border: none; background: none; padding: 0 0.3rem; color: var(--c-primary); text-decoration: underline; cursor: pointer; font-size: 0.85rem; }
+.pd-panel button.pd-link:disabled { color: var(--c-muted); text-decoration: none; }
+.pd-flash { grid-column: span 1; }
+.pd-parts { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.3rem; }
+.pd-parts li { display: grid; grid-template-columns: minmax(7rem, 1fr) minmax(4rem, 1.2fr) auto; gap: 0.5rem; align-items: center; font-size: 0.85rem; }
+.pd-part-name { overflow-wrap: anywhere; }
+.pd-bar { display: block; height: 0.5rem; border-radius: 999px; background: color-mix(in srgb, var(--c-line) 70%, transparent); overflow: hidden; }
+.pd-bar span { display: block; height: 100%; background: var(--c-gold); }
+.pd-bar-inline { display: inline-block; width: 6rem; vertical-align: middle; margin-left: 0.4rem; }
+.pd-chip-power-off, .pd-chip-power-powering_off { border-color: var(--c-danger); color: var(--c-danger); }
+.pd-chip-power-resting { border-color: var(--c-muted); }
+@media (max-width: 720px) { .pd-parts li { grid-template-columns: 1fr; } }

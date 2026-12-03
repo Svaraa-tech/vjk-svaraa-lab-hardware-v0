@@ -148,10 +148,10 @@ export class PendantAudio {
     }
   }
 
-  tone(kind: 'find' | 'chime') {
+  tone(kind: 'find' | 'chime' | 'beep') {
     const ctx = this.audio();
     if (!ctx || this.muted) return;
-    const notes = kind === 'find' ? [1760, 1320, 1760, 1320, 1760] : [880, 1320];
+    const notes = kind === 'find' ? [1760, 1320, 1760, 1320, 1760] : kind === 'beep' ? [1000] : [880, 1320];
     notes.forEach((f, i) => {
       const o = ctx.createOscillator();
       const g = ctx.createGain();
@@ -168,6 +168,19 @@ export class PendantAudio {
     this.muted = m;
     if (m && typeof speechSynthesis !== 'undefined') speechSynthesis.cancel();
     this.pause(false);
+  }
+
+  /** Plays 16 kHz mono PCM (what the phone received from the pendant microphone). */
+  playPcm(pcm: Int16Array, rate = 16000) {
+    const ctx = this.audio();
+    if (!ctx || !pcm.length) return;
+    const buf = ctx.createBuffer(1, pcm.length, rate);
+    const ch = buf.getChannelData(0);
+    for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768;
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(ctx.destination);
+    src.start();
   }
 
   dispose() {

@@ -10,6 +10,8 @@ export type Scenario = {
   pillar: string;
   title: string;
   summary: string;
+  /** External flash size for this scenario (default 16 MB pendant; 8 = nRF5340 DK). */
+  flashMb?: number;
   run: (sim: PendantSim, alive: () => boolean) => Promise<void>;
 };
 
@@ -33,14 +35,17 @@ export const SCENARIOS: Scenario[] = [
   {
     id: 'recite',
     pillar: 'Recite',
-    title: 'Bhajan by voice, stop with a tap',
-    summary: 'Asks for Hanuman Chalisa; the phone tells the pendant to play the copy stored on its flash.',
+    title: 'Bhajan by voice: copied to flash, then played',
+    summary: 'Asks for Hanuman Chalisa. It is not on the pendant yet, so the phone copies it (1.4 MB over BLE), then plays it from flash.',
     async run(sim, alive) {
       sim.narrate('Amma asks for Hanuman Chalisa.');
       await sim.say('bhajan');
       await sim.waitQuiet();
       if (!alive()) return;
-      sim.narrate('Playing from the pendant’s own storage (placeholder drone). A tap stops it.');
+      sim.narrate('Not on the pendant yet: the phone copies 8 minutes of Opus audio (≈1.4 MB) into the bhajan area of the flash.');
+      await sim.until(() => sim.snapshot().state.playing !== null, 120_000);
+      if (!alive()) return;
+      sim.narrate('Copied and checked (SHA-256). Playing from the pendant’s own storage (placeholder drone). A tap stops it.');
       await sim.wait(8000);
       if (!alive()) return;
       await sim.tap();
@@ -293,11 +298,120 @@ export const SCENARIOS: Scenario[] = [
   {
     id: 'battery',
     pillar: 'Platform',
-    title: 'Battery low',
-    summary: 'Spoken warning, red status light, and the family is told.',
-    async run(sim) {
-      sim.setBattery(14);
+    title: 'Battery: 20 %, 10 %, empty, charger',
+    summary: 'Two spoken warnings, then a clean shutdown that tells the family; the charger turns it back on.',
+    async run(sim, alive) {
+      sim.narrate('Battery at 19 %: a gentle reminder to charge today.');
+      sim.setBattery(19);
       await sim.waitQuiet();
+      if (!alive()) return;
+      sim.narrate('Battery at 9 %: a firmer warning and a red status light.');
+      sim.setBattery(9);
+      await sim.waitQuiet();
+      if (!alive()) return;
+      sim.narrate('Battery at 3 %: the pendant tells the family, then switches itself off cleanly.');
+      sim.setBattery(3);
+      await sim.waitQuiet();
+      await sim.wait(5000);
+      if (!alive()) return;
+      sim.narrate('Off. The button does nothing now. Amma puts it on the charger.');
+      await sim.hold(3300);
+      sim.setBattery(5, true);
+      await sim.wait(4000);
+      await sim.waitQuiet();
+      sim.narrate('On again: new boot, reconnected, time re-synced from the phone.');
+    },
+  },
+  {
+    id: 'power_off',
+    pillar: 'Platform',
+    title: 'Switch off for storage (family app)',
+    summary: 'There is no off gesture. Anu switches it off from the app; the charger wakes it.',
+    async run(sim, alive) {
+      sim.narrate('A long press means SOS, so the wearer has no off gesture. Anu uses the family app.');
+      sim.switchOff();
+      await sim.waitQuiet();
+      await sim.wait(5000);
+      if (!alive()) return;
+      sim.narrate('Off: no lights, no radio. A press of the button does nothing.');
+      await sim.tap();
+      await sim.wait(2000);
+      sim.narrate('Placed on the charger: it powers on and reconnects.');
+      sim.setBattery(60, true);
+      await sim.wait(4000);
+      await sim.waitQuiet();
+      sim.setBattery(60, false);
+    },
+  },
+  {
+    id: 'offline_note',
+    pillar: 'Repository',
+    title: 'Phone away: voice message saved, sent later',
+    summary: 'Tap with no phone nearby: the pendant records to flash, then hands the audio to the phone when it returns.',
+    async run(sim, alive) {
+      sim.setInRange(false);
+      sim.narrate('The phone is in another room. Amma taps to talk.');
+      await sim.wait(800);
+      await sim.tap();
+      await sim.until(() => sim.snapshot().state.mic.open, 15_000);
+      if (!alive()) return;
+      sim.narrate('After the beep she speaks. The audio is compressed (ADPCM) into the notes area of the flash.');
+      sim.recordNoteAudio('Tell Anu to bring my reading glasses on Sunday');
+      await sim.until(() => sim.snapshot().state.voice === 'idle', 15_000);
+      await sim.waitQuiet();
+      if (!alive()) return;
+      sim.narrate('The phone comes back: the pendant reports the note, sends the audio over BLE, and deletes it once the phone has it.');
+      sim.setInRange(true);
+      await sim.until(() => sim.snapshot().notes.length > 0, 30_000);
+      await sim.wait(1500);
+    },
+  },
+  {
+    id: 'voice_audio',
+    pillar: 'Respond',
+    title: 'Real audio path: speak → ADPCM frames → phone',
+    summary: 'Same as talking into the pendant: microphone frames go out on AUDIO_TX and the phone decodes them.',
+    async run(sim, alive) {
+      sim.narrate('Amma taps and speaks. (Headless: synthetic voice; use the microphone switch to speak yourself.)');
+      await sim.tap();
+      sim.speakAudio('Tell my daughter I will call her tonight');
+      await sim.until(() => sim.snapshot().state.voice === 'idle', 10_000);
+      await sim.waitQuiet();
+      if (!alive()) return;
+      sim.narrate('The phone received 166-byte packets every 20 ms, decoded them, and the “backend” understood the request.');
+    },
+  },
+  {
+    id: 'wake_word',
+    pillar: 'Respond',
+    title: '“Hey Svaraa” instead of a tap',
+    summary: 'The wake word opens the microphone like a tap. (Detector hardware still to be chosen.)',
+    async run(sim, alive) {
+      sim.narrate('Amma says “Hey Svaraa, what is the weather today?”');
+      sim.wakeWord();
+      sim.speakAudio('What is the weather today?');
+      await sim.until(() => sim.snapshot().state.voice === 'idle', 10_000);
+      await sim.waitQuiet();
+      if (!alive()) return;
+      sim.narrate('Same path as a tap after the wake word. On hardware the detector costs battery: see the notes.');
+    },
+  },
+  {
+    id: 'storage',
+    pillar: 'Recite',
+    title: 'Flash full on the 8 MB development board',
+    summary: 'Copies an aarti (fits), then a 20-minute Gayatri mantra (does not fit): the pendant refuses before any data is sent.',
+    flashMb: 8,
+    async run(sim, alive) {
+      sim.narrate('nRF5340 DK: 8 MB flash, about 4 MB of it for bhajans. One bhajan is there from the factory.');
+      await sim.wait(1500);
+      sim.copyTrack('sim-om-jai-jagdish');
+      await sim.until(() => sim.hasOnPendant('sim-om-jai-jagdish'), 90_000);
+      if (!alive()) return;
+      sim.narrate('Now the 20-minute Gayatri mantra (3.6 MB). Not enough space left.');
+      sim.copyTrack('sim-gayatri-108');
+      await sim.wait(3000);
+      sim.narrate('Refused up front (no_space): the phone must delete something first, or the pendant needs a 16 MB chip.');
     },
   },
 ];

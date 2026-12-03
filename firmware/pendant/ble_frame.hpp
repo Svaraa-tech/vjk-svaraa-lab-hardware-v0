@@ -13,7 +13,9 @@ constexpr size_t kHeaderBytes = 10;
 constexpr size_t kAttHeaderBytes = 3;
 constexpr size_t kMaxMessageBytes = 8192;
 
-enum FrameKind : uint8_t { Event = 1, SignedCommand = 2, Command = 4 };
+// Reply = pendant -> phone answer to a command (content results, inventory). Not an event: never forwarded
+// to the backend, not stored in the outbox.
+enum FrameKind : uint8_t { Event = 1, SignedCommand = 2, Reply = 3, Command = 4 };
 
 inline uint16_t crc16_ccitt_false(const uint8_t* p, size_t n) {
   uint16_t crc = 0xFFFF;

@@ -1,6 +1,6 @@
 #pragma once
-// Svaraa pendant application core. Platform-free: time, randomness, sensors and the radio are
-// passed in; LEDs, sounds, haptics and BLE packets come out. The same code runs in the browser
+// Svaraa pendant application core. Platform-free: time, randomness, sensors, microphone and the radio
+// are passed in; LEDs, sounds, haptics and BLE packets come out. The same code runs in the browser
 // (WebAssembly), on the Zephyr simulators and on the nRF5340.
 //
 // Safety state (SOS phases) is owned by the reviewed reducer in firmware/core/sos_core.hpp.
@@ -11,19 +11,23 @@
 #include <vector>
 
 #include "../core/sos_core.hpp"
+#include "adpcm.hpp"
 #include "ble_frame.hpp"
 #include "button.hpp"
 #include "fall_detector.hpp"
+#include "storage.hpp"
 
 namespace svaraa::pendant {
 
-constexpr const char* kFirmwareVersion = "0.1.0-sim";
+constexpr const char* kFirmwareVersion = "0.2.0-sim";
 constexpr const char* kSchemaVersion = "1.1";
 
 using Uuid = std::array<uint8_t, 16>;
 
 // Characteristic numbers = last digit of the UUID (96b0710X-79ac-407f-88a5-23fae7871e06).
-enum Channel : uint8_t { AudioTx = 1, AudioRx = 2, Control = 3, EventCh = 4, CommandCh = 5, StatusCh = 6 };
+enum Channel : uint8_t {
+  AudioTx = 1, AudioRx = 2, Control = 3, EventCh = 4, CommandCh = 5, StatusCh = 6, ContentCh = 7,
+};
 
 // CONTROL opcodes shared with the app (services/pendant/protocol.ts). Append only.
 enum Op : uint8_t {
@@ -34,20 +38,26 @@ enum Op : uint8_t {
 enum class Kind : uint8_t {
   SosCreated = 1, SosCancelRequested = 2, Heartbeat = 3, LocationUpdated = 4, LocationTagged = 5,
   DrillStep = 6, FallDetected = 10, FallDismissed = 11, ReminderFired = 20, ReminderResponded = 21,
-  PrivacyChanged = 30, ReciteSession = 40, DeviceFault = 50,
+  PrivacyChanged = 30, ReciteSession = 40, DeviceFault = 50, PowerOff = 51, PowerOn = 52,
+  VoiceNoteRecorded = 60,
 };
 const char* kind_name(Kind k);
 
 enum class Cmd : uint8_t {
   TimeSync = 1, EventReceipt = 2, SosUpdate = 3, ReminderSchedule = 4, RecitePlay = 5,
   ReciteStop = 6, Settings = 7, FindPendant = 8, DrillStart = 9, VoiceSos = 10, ReminderRespond = 11,
+  ContentBegin = 12, ContentCommit = 13, ContentDelete = 14, NoteFetch = 15, NoteDelete = 16,
+  PowerOffCmd = 17, ContentList = 18,
 };
+
+// Replies (frame kind 3 on EVENT): CBOR {1: code, 2: body}.
+enum class Reply : uint8_t { ContentResult = 1, Inventory = 2 };
 
 struct Packet { uint8_t channel; std::vector<uint8_t> data; };
 struct Rgb { uint8_t r, g, b; };
 enum class Anim : uint8_t { Solid, Pulse, Blink, Breathe, Countdown };
 struct Face { std::array<Rgb, 5> px{}; Anim anim = Anim::Solid; };
-// Things the hardware does once: speak a stored prompt, play/stop a track, buzz the motor.
+// Things the hardware does once: speak a stored prompt, play a clip/track, buzz the motor.
 struct Effect { std::string type, id, text; };
 
 struct Track { std::string id, title; };
@@ -57,6 +67,7 @@ struct Reminder {
   Uuid id{};
   int64_t due_utc = 0;     // ms since epoch, UTC (server's due_at)
   std::string text;
+  std::string clip_id;     // pre-rendered spoken clip in flash (reminder_clips), if the phone sent one
   bool repeat = false;     // repeat_until_confirmed: up to 3 tries, 5 min apart
   uint8_t attempts = 0;
   St st = St::Waiting;
@@ -74,9 +85,11 @@ struct OutboxItem {
   uint64_t sent_at = 0;
 };
 
+enum class Power : uint8_t { Active = 0, Resting = 1, PoweringOff = 2, Off = 3 };
+
 class Pendant {
  public:
-  Pendant(uint64_t seed, std::string device_id);
+  Pendant(uint64_t seed, std::string device_id, uint32_t flash_mb = 16);
 
   // ---- inputs ----
   void boot(uint64_t now, bool button_down);
@@ -87,7 +100,11 @@ class Pendant {
   void battery(float percent, bool charging, uint64_t now);
   void link(bool connected, uint64_t now);
   void ble_write(uint8_t channel, const uint8_t* p, size_t n, uint64_t now);
-  // Simulator only: the wearer finished speaking (the device's silence detector).
+  // Microphone: 16 kHz mono PCM, one 20 ms frame (320 samples) per call. Ignored unless the mic is open.
+  void audio(const int16_t* pcm, size_t n, uint64_t now);
+  // On-device wake-word detector fired ("Hey Svaraa"). Hardware TBD; see docs.
+  void wake_word(uint64_t now);
+  // Simulator only (no audio fed): the wearer finished speaking.
   void voice_end(uint16_t frames, uint64_t now);
   void tick(uint64_t now);
 
@@ -102,12 +119,14 @@ class Pendant {
   const Core& sos() const { return core_; }
   const std::vector<OutboxItem>& outbox() const { return outbox_; }
   const std::vector<Reminder>& reminders() const { return reminders_; }
+  const Flash& flash() const { return flash_; }
+  Power power() const { return power_; }
   bool linked() const { return connected_ && link_ready_; }
   const char* voice_state() const;
   static std::string uuid_str(const Uuid& u);
 
  private:
-  enum class Voice : uint8_t { Idle, Listening, Speaking };
+  enum class Voice : uint8_t { Idle, Listening, Speaking, Recording };
 
   // gestures and features
   void on_gesture(Gesture g, uint64_t now);
@@ -118,13 +137,29 @@ class Pendant {
   void stop_recite(const char* reason, uint64_t now);
   void play_track(const Track& t, uint64_t now);
   void talk(uint64_t now);
+  void open_mic(uint64_t now, uint64_t delay_ms, const char* why);
+  void end_utterance(const char* why, uint64_t now, bool cancelled = false);
+  void start_note(uint64_t now);
+  void finish_note(bool keep, uint64_t now);
+  void cancel_voice(uint64_t now);
+
+  // power
+  void begin_power_off(const char* reason, const std::string& by, uint64_t now);
+  void power_on(const char* reason, uint64_t now);
+  void wake_from_rest(const char* why, uint64_t now);
 
   // BLE
   void on_control(const uint8_t* p, size_t n, uint64_t now);
   void on_command(const ble::Reassembler::Message& m, uint64_t now);
+  void on_content(const uint8_t* p, size_t n, uint64_t now);
   void send_control(std::vector<uint8_t> bytes);
+  void send_reply(Reply code, const std::vector<uint8_t>& body_map);
+  void content_result(uint16_t tid, const std::string& id, const char* result, uint32_t bytes, const char* detail = "");
+  void send_inventory();
+  void pump_uploads();
   void flush_outbox(uint64_t now);
   void notify_status(bool force);
+  void collect_clips();
 
   // events
   void emit(Kind k, const std::vector<uint8_t>& payload_map, uint64_t now, bool critical,
@@ -133,6 +168,7 @@ class Pendant {
   Uuid new_uuid();
   bool utc_known() const { return utc_known_; }
   int64_t utc_now(uint64_t now) const { return static_cast<int64_t>(now) + utc_offset_; }
+  bool sos_busy() const;
 
   void say(const char* id, const std::string& text) { effects_.push_back({"say", id, text}); }
   void haptic(const char* pattern) { effects_.push_back({"haptic", pattern, ""}); }
@@ -167,6 +203,14 @@ class Pendant {
   float battery_ = -1.f;
   bool charging_ = false;
   bool low_battery_warned_ = false;
+  uint8_t battery_warn_level_ = 0;  // 0 none, 1 = 20 % told, 2 = 10 % told
+
+  // power
+  Power power_ = Power::Active;
+  uint64_t power_off_at_ = 0;
+  std::string off_reason_;
+  uint64_t last_motion_ = 0;
+  float rest_ax_ = 0, rest_ay_ = -1000.f, rest_az_ = 0;
 
   bool connected_ = false;
   bool link_ready_ = false;
@@ -182,8 +226,14 @@ class Pendant {
   std::vector<Reminder> reminders_;
   std::string schedule_version_;
   uint64_t confirm_until_ = 0;
+  uint64_t reminder_window_at_ = 0;  // voice answer window opens when the spoken reminder has finished
 
-  std::vector<Track> library_;
+  Flash flash_;
+  struct Download { uint16_t tid; std::string id; };
+  struct Upload { uint16_t tid; std::string id; uint32_t offset; };
+  std::vector<Download> downloads_;
+  std::vector<Upload> uploads_;
+
   bool playing_ = false;
   bool paused_for_reminder_ = false;
   Track track_{};
@@ -191,6 +241,15 @@ class Pendant {
 
   Voice voice_ = Voice::Idle;
   uint64_t voice_started_ = 0;
+  uint64_t mic_open_at_ = 0;       // mic starts listening here (after a prompt has been spoken)
+  bool beeped_ = false;
+  audio::AdpcmEncoder enc_;
+  audio::VoiceActivity vad_;
+  uint16_t audio_seq_ = 0;
+  uint16_t utt_frames_ = 0;
+  bool audio_seen_ = false;        // real microphone frames arrived during this utterance
+  std::string note_id_;
+  Uuid note_uuid_{};
   uint64_t find_until_ = 0;
   uint64_t hold_tick_mark_ = 0;
 

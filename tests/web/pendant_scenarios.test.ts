@@ -10,9 +10,17 @@ type Check = { name: string; ok: boolean; detail?: string };
 
 const expectations: Record<string, (sim: PendantSim) => Check[]> = {
   morning: (s) => [has(s, 'reply spoken', () => s.snapshot().timeline.some((t) => t.title === 'PLAYBACK_END'))],
-  recite: (s) => [kind(s, 'recite.session', 1)],
+  recite: (s) => [
+    kind(s, 'recite.session', 1),
+    has(s, 'Hanuman Chalisa copied to flash', () => s.hasOnPendant('sim-hanuman-chalisa')),
+    has(s, 'it played the copied track', () => s.snapshot().backend.some((e) => e.kind === 'recite.session' && e.payload.track_id === 'sim-hanuman-chalisa')),
+  ],
   recite_offline: (s) => [kind(s, 'recite.session', 1)],
-  remind_taken: (s) => [kind(s, 'reminder.fired', 1), resp(s, 'taken', 'button')],
+  remind_taken: (s) => [
+    kind(s, 'reminder.fired', 1),
+    resp(s, 'taken', 'button'),
+    has(s, 'reminder spoken from its flash clip', () => s.snapshot().timeline.some((t) => t.title.includes('Reminder clip') && t.title.includes('is on the pendant'))),
+  ],
   remind_voice: (s) => [resp(s, 'taken', 'voice')],
   remind_missed: (s) => [kind(s, 'reminder.fired', 3), resp(s, 'no_response', 'none')],
   sos_manual: (s) => [trigger(s, 'manual_button'), card(s, 'is on it')],
@@ -39,7 +47,41 @@ const expectations: Record<string, (sim: PendantSim) => Check[]> = {
     has(s, 'drill event', () => s.snapshot().backend.some((e) => e.kind === 'sos.created' && e.mode === 'drill' && !!e.drill_id)),
     has(s, 'pendant reached human_ack', () => s.snapshot().timeline.some((t) => t.title.includes('human_ack'))),
   ],
-  battery: (s) => [card(s, 'battery low')],
+  battery: (s) => [
+    card(s, 'battery low'),
+    card(s, 'battery empty'),
+    has(s, 'power_off reason battery_empty', () => s.snapshot().backend.some((e) => e.kind === 'device.power_off' && e.payload.reason === 'battery_empty')),
+    kind(s, 'device.power_on', 1),
+    kind(s, 'sos.created', 0),
+    has(s, 'reconnected after charging', () => s.snapshot().state.link.ready),
+  ],
+  power_off: (s) => [
+    has(s, 'power_off by Anu', () => s.snapshot().backend.some((e) => e.kind === 'device.power_off' && e.payload.reason === 'ship_mode' && String(e.payload.by).includes('Anu'))),
+    kind(s, 'device.power_on', 1),
+    has(s, 'tap while off did nothing', () => !s.snapshot().timeline.some((t) => t.title.includes('WAKE_DETECTED'))),
+    has(s, 'on and linked again', () => s.snapshot().state.power === 'active' && s.snapshot().state.link.ready),
+  ],
+  offline_note: (s) => [
+    kind(s, 'voice_note.recorded', 1),
+    has(s, 'note audio reached the backend', () => s.snapshot().notes.some((n) => n.audioId !== undefined)),
+    has(s, 'SHA-256 verified', () => s.snapshot().timeline.some((t) => t.title.includes('SHA-256 matches'))),
+    has(s, 'deleted from pendant flash', () => !s.snapshot().state.flash.items.some((i) => i.kind === 'voice_note')),
+  ],
+  voice_audio: (s) => [
+    has(s, 'AUDIO_TX frames sent', () => (s.snapshot().lastUtterance?.frames ?? 0) > 50),
+    has(s, '166-byte packets', () => { const u = s.snapshot().lastUtterance; return !!u && u.bytes === u.frames * 166; }),
+    card(s, 'Message from Amma'),
+    has(s, 'message text from speech', () => s.snapshot().family.some((c) => (c.body ?? '').includes('call her tonight'))),
+  ],
+  wake_word: (s) => [
+    has(s, 'listened after wake word', () => s.snapshot().timeline.some((t) => t.title.includes('wake word'))),
+    has(s, 'weather reply', () => s.snapshot().timeline.some((t) => t.title === 'voice → intent: weather (Respond)')),
+  ],
+  storage: (s) => [
+    has(s, 'aarti stored', () => s.hasOnPendant('sim-om-jai-jagdish')),
+    has(s, 'gayatri refused: no space', () => s.snapshot().timeline.some((t) => t.title.includes('no_space'))),
+    has(s, 'gayatri not on flash', () => !s.hasOnPendant('sim-gayatri-108')),
+  ],
 };
 
 function has(_s: PendantSim, name: string, f: () => boolean): Check {
@@ -73,11 +115,13 @@ export async function main() {
   const only = process.argv[2];
   for (const sc of SCENARIOS) {
     if (only && sc.id !== only) continue;
+    sim.flashMb = sc.flashMb ?? 16;
     sim.reset();
     sim.audio.setMuted(true);
     const t0 = Date.now();
     await sc.run(sim, () => true);
     await sim.wait(2000);
+    if (process.env.DUMP_TIMELINE) for (const t of sim.snapshot().timeline) console.log(`   ${(t.t / 1000).toFixed(1).padStart(7)} ${t.dir ?? t.who} ${t.channel ?? ''} ${t.title}${t.bytes ? ` [${t.bytes} B]` : ''}`);
     const checks = expectations[sc.id]?.(sim) ?? [{ name: 'no expectations defined', ok: false }];
     allEvents.push(...sim.snapshot().backend);
     if (process.env.SIZES) {

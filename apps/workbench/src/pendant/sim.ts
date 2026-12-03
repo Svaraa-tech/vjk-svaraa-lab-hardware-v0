@@ -2,11 +2,14 @@
  * Browser pendant simulation: the WebAssembly firmware core + a virtual phone + a mock backend/family app.
  *
  * Honest boundaries:
- * - Pendant behaviour, LEDs, events and BLE bytes come from the C++ core (firmware/pendant).
+ * - Pendant behaviour, LEDs, events, microphone frames, flash bookkeeping and BLE bytes come from the C++
+ *   core (firmware/pendant).
  * - The virtual phone speaks protocol v2 byte for byte, but stands in for the React Native app.
  * - The mock backend stands in for the Svaraa API; signatures are a SIM marker, not Ed25519.
- * - Speech audio is not streamed: the chosen phrase is handed to the phone (audio frames not modelled).
+ * - Speech-to-text is the browser's (or a scripted transcript in tests), standing in for the backend's.
+ * - Bhajan / clip bytes are generated filler with real sizes and real SHA-256 checks, not real audio.
  */
+import { decodeAdpcmFrame, decodeAdpcmStream } from './adpcm';
 import { PendantAudio } from './audio';
 import { PendantCore, type Effect, type PendantState } from './core';
 import {
@@ -17,15 +20,19 @@ import {
   FrameKind,
   Op,
   Reassembler,
+  contentPacket,
+  decodeReply,
   decodeStatus,
   describeControl,
   encodeCommand,
   eventToJson,
   fragment,
+  parseContentPacket,
   uuidToBytes,
   type DeviceEvent,
   type PendantStatusV2,
 } from './protocol';
+import { sha256, toHexString } from './sha256';
 import { REST, TRACES, type MotionTrace, type Sample } from './traces';
 
 export const STEP_MS = 20;
@@ -33,6 +40,8 @@ export const DEVICE_ID = 'svp-sim-2041';
 const SIM_SIG = 'sim-ed25519:lab-only-not-a-real-signature';
 const WEARER = 'Amma';
 const GUARDIAN = 'Anu (daughter)';
+const CONTENT_CHUNK = 185 - 3 - 6;         // ATT payload minus the CONTENT header
+const DOWNLOAD_PACKETS_PER_STEP = 4;       // ≈ 35 KB/s: a realistic phone write-without-response rate
 
 export type Who = 'pendant' | 'phone' | 'backend' | 'family' | 'note';
 export type TimelineItem = {
@@ -55,8 +64,9 @@ export type FamilyCard = {
   body?: string;
   incidentId?: string;
   actions?: Array<'ack' | 'resolve'>;
+  audioId?: number;
 };
-export type Note = { id: number; text: string; status: 'pending_review' | 'kept' };
+export type Note = { id: number; text: string; status: 'pending_review' | 'kept'; audioId?: number };
 export type Phrase = { id: string; text: string; pillar: string };
 
 export const PHRASES: Phrase[] = [
@@ -71,12 +81,55 @@ export const PHRASES: Phrase[] = [
   { id: 'help', text: 'Help me! I need help', pillar: 'Rescue' },
 ];
 
-const TRACKS = [
-  { track_id: 'sim-morning-bhajan', title: 'Morning bhajan (placeholder drone)' },
-  { track_id: 'sim-hanuman-chalisa', title: 'Hanuman Chalisa (placeholder drone)' },
+/** Free text -> intent (stand-in for the backend's language understanding). English + common Hindi words. */
+const INTENTS: Array<{ id: string; re: RegExp }> = [
+  { id: 'help', re: /\b(help|bachao|madad|emergency|i fell|gir gay)/i },
+  { id: 'taken', re: /\b(taken|took|have had|kha li|le li|ho gaya|done with) .*?(medicine|tablet|pill|dawai|dawa)|\b(medicine|tablet|dawai).*\b(taken|took|le li|kha li)/i },
+  { id: 'riddle_answer', re: /\becho\b|pratidhwani/i },
+  { id: 'riddle', re: /\briddle|paheli|puzzle/i },
+  { id: 'bhajan', re: /\b(play|chalao|sunao|bajao)\b|bhajan|chalisa|aarti|mantra|song|music/i },
+  { id: 'remember', re: /\b(remember|note|yaad|don't forget|remind me that)/i },
+  { id: 'tell_daughter', re: /\b(tell|message|bol do|bata do)\b.*\b(daughter|anu|beti|son|family)/i },
+  { id: 'weather', re: /weather|mausam|temperature|rain|baarish/i },
+  { id: 'briefing', re: /good morning|my day|today|aaj|what.*(plan|schedule)/i },
 ];
+export function intentOf(text: string): Phrase | null {
+  for (const i of INTENTS) {
+    if (i.re.test(text)) {
+      const base = PHRASES.find((p) => p.id === i.id)!;
+      return { ...base, text };
+    }
+  }
+  return null;
+}
 
-type ScheduleItem = { reminder_id: string; text: string; due_at: number; repeat_until_confirmed: boolean };
+/** The phone's bhajan catalogue (what the app could copy onto the pendant). Sizes: Opus 24 kbit/s. */
+export type CatalogTrack = { track_id: string; title: string; minutes: number; match: RegExp };
+export const CATALOG: CatalogTrack[] = [
+  { track_id: 'sim-morning-bhajan', title: 'Morning bhajan (placeholder drone)', minutes: 5, match: /morning/i },
+  { track_id: 'sim-hanuman-chalisa', title: 'Hanuman Chalisa (placeholder drone)', minutes: 8, match: /chalisa|hanuman/i },
+  { track_id: 'sim-om-jai-jagdish', title: 'Om Jai Jagdish Hare (placeholder drone)', minutes: 6, match: /aarti|jagdish/i },
+  { track_id: 'sim-gayatri-108', title: 'Gayatri Mantra ×108 (placeholder drone)', minutes: 20, match: /gayatri|mantra/i },
+];
+export const trackBytes = (minutes: number) => Math.round(minutes * 60 * 3000);  // 24 kbit/s = 3000 B/s
+export const clipMs = (text: string) => 1200 + 65 * text.length;              // must match the firmware
+const clipBytes = (text: string) => Math.round((clipMs(text) / 1000) * 2000);  // Opus 16 kbit/s
+
+type ScheduleItem = { reminder_id: string; text: string; due_at: number; repeat_until_confirmed: boolean; clip_id: string };
+type Download = {
+  tid: number;
+  contentId: string;
+  kind: 'track' | 'reminder_clip';
+  title: string;
+  data: Uint8Array;
+  offset: number;
+  state: 'begin' | 'sending' | 'commit';
+  started: number;
+  then?: () => void;
+};
+type Upload = { tid: number; noteId: string; size: number; buf: Uint8Array; got: number };
+export type Utterance = { frames: number; bytes: number; pcm: Int16Array; transcript: string; ms: number };
+export type InventoryItem = { content_id: string; kind: string; title: string; bytes: number; complete: boolean; factory: boolean };
 
 export type SimSnapshot = {
   now: number;
@@ -90,10 +143,21 @@ export type SimSnapshot = {
   backend: DeviceEvent[];
   family: FamilyCard[];
   notes: Note[];
-  phone: { inRange: boolean; listening: boolean; status: PendantStatusV2 | null; autoAck: boolean };
+  phone: {
+    inRange: boolean;
+    listening: boolean;
+    status: PendantStatusV2 | null;
+    autoAck: boolean;
+    micLive: boolean;
+    heard: string;
+    downloads: Array<{ contentId: string; title: string; kind: string; offset: number; size: number }>;
+    inventory: InventoryItem[];
+  };
+  lastUtterance: Utterance | null;
   motion: { id: string; label: string } | null;
   narration: string;
   schedule: ScheduleItem[];
+  flashMb: number;
 };
 
 function uuid4(): string {
@@ -105,6 +169,43 @@ function uuid4(): string {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
 
+function hash32(s: string) {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619) >>> 0;
+  return h;
+}
+
+/** Deterministic filler bytes for a content item (stands in for the encoded audio). */
+function fillerBytes(id: string, size: number): Uint8Array {
+  const out = new Uint8Array(size);
+  let x = hash32(id) || 1;
+  for (let i = 0; i < size; i++) {
+    x ^= x << 13; x >>>= 0;
+    x ^= x >>> 17;
+    x ^= x << 5; x >>>= 0;
+    out[i] = x & 0xff;
+  }
+  return out;
+}
+
+/** Synthetic "speech" for headless runs: a voiced, amplitude-modulated tone (enough for the firmware's VAD). */
+export function syntheticSpeech(ms: number, offset = 0): Int16Array[] {
+  const frames: Int16Array[] = [];
+  for (let f = 0; f < ms / STEP_MS; f++) {
+    const pcm = new Int16Array(320);
+    for (let i = 0; i < 320; i++) {
+      const t = (offset + f * 320 + i) / 16000;
+      const env = 0.55 + 0.45 * Math.sin(2 * Math.PI * 4 * t);
+      pcm[i] = Math.round(9000 * env * (Math.sin(2 * Math.PI * 180 * t) + 0.5 * Math.sin(2 * Math.PI * 360 * t)) / 1.5);
+    }
+    frames.push(pcm);
+  }
+  return frames;
+}
+
+/** Transcriber hook: the UI plugs in browser speech recognition; tests use scripted text. */
+export type Transcriber = { begin(): void; end(): Promise<string> };
+
 export class PendantSim {
   readonly audio = new PendantAudio();
   private core!: PendantCore;
@@ -112,6 +213,7 @@ export class PendantSim {
   private utcBase = Date.now();
   speed = 1;
   paused = false;
+  flashMb = 16;
   private loop?: number;
   private lastReal = 0;
   private listeners = new Set<() => void>();
@@ -123,16 +225,28 @@ export class PendantSim {
   private pose: Sample = REST;
   private batteryPct = 82;
   private charging = false;
+  private micLive = false;
+  private scripted: Int16Array[] = [];
+  private prevPower: PendantState['power'] = 'active';
 
   // phone
   private inRange = false;
   private listening = false;
   private pendingPhrase: Phrase | null = null;
+  private scriptedTranscript = '';
+  private heard = '';
+  transcriber?: Transcriber;
+  private utt: { frames: number; bytes: number; pcm: Int16Array[]; started: number } | null = null;
+  private lastUtterance: Utterance | null = null;
   private status: PendantStatusV2 | null = null;
   private events = new Reassembler();
   private msgId = 0;
+  private tid = 0;
   private mtu = 185;
   private askedRiddle = false;
+  private downloads: Download[] = [];
+  private uploads = new Map<number, Upload>();
+  private inventory: InventoryItem[] = [];
   autoAck = false;
 
   // backend + family
@@ -142,6 +256,8 @@ export class PendantSim {
   private family: FamilyCard[] = [];
   private notes: Note[] = [];
   private schedule: ScheduleItem[] = [];
+  private audioStore = new Map<number, Int16Array>();
+  private noteTranscripts = new Map<string, string>();
 
   // ui
   private timeline: TimelineItem[] = [];
@@ -169,17 +285,28 @@ export class PendantSim {
     this.pose = REST;
     this.batteryPct = 82;
     this.charging = false;
+    this.scripted = [];
+    this.prevPower = 'active';
     this.inRange = false;
     this.listening = false;
     this.pendingPhrase = null;
+    this.scriptedTranscript = '';
+    this.heard = '';
+    this.utt = null;
+    this.lastUtterance = null;
     this.status = null;
     this.events = new Reassembler();
+    this.downloads = [];
+    this.uploads.clear();
+    this.inventory = [];
     this.backend = [];
     this.seen.clear();
     this.incidents.clear();
     this.family = [];
     this.notes = [];
     this.schedule = [];
+    this.audioStore.clear();
+    this.noteTranscripts.clear();
     this.timeline = [];
     this.tasks = [];
     for (const w of this.waiters) w.resolve();
@@ -188,7 +315,7 @@ export class PendantSim {
     this.narration = '';
     this.askedRiddle = false;
     const seed = crypto.getRandomValues(new Uint32Array(2));
-    this.core.init(seed[0] * 4294967296 + seed[1], DEVICE_ID, 0, false);
+    this.core.init(seed[0] * 4294967296 + seed[1], DEVICE_ID, 0, false, this.flashMb);
     this.core.battery(this.batteryPct, this.charging, 0);
     this.core.altitude(10);
     this.audio.onCaption = (text, source) => {
@@ -196,7 +323,7 @@ export class PendantSim {
       this.touch();
     };
     this.drain();
-    this.note('Pendant booted (firmware core running as WebAssembly). Phone not connected yet.');
+    this.note(`Pendant booted (firmware core running as WebAssembly, ${this.flashMb} MB external flash). Phone not connected yet.`);
     this.setInRange(true);
     this.touch();
   }
@@ -256,8 +383,11 @@ export class PendantSim {
     const s = this.sampleMotion();
     this.core.accel(s.x, s.y, s.z, this.now);
     if (s.alt !== undefined) this.core.altitude(s.alt);
+    // Scripted microphone (tests/scenarios): one 20 ms frame per step. Live mic frames arrive via micFrame().
+    if (this.scripted.length && dt === STEP_MS) this.core.audio(this.scripted.shift()!, this.now);
     this.core.tick(this.now);
     this.drain();
+    this.pumpDownloads();
     if (this.tasks.length) {
       const due = this.tasks.filter((t) => t.at <= this.now);
       this.tasks = this.tasks.filter((t) => t.at > this.now);
@@ -269,8 +399,10 @@ export class PendantSim {
       for (const w of due) w.resolve();
       woke = due.length > 0;
     }
+    const st = this.stateNow();
     // Phone forgets "listening" once the pendant stops listening (timeout, tap, privacy).
-    if (this.listening && this.stateNow().voice !== 'listening') this.listening = false;
+    if (this.listening && st.voice !== 'listening') this.listening = false;
+    this.watchPower(st.power);
     this.dirty = true;
     return woke;
   }
@@ -322,6 +454,7 @@ export class PendantSim {
     this.charging = charging;
     this.core.battery(pct, charging, this.now);
     this.drain();
+    this.watchPower(this.stateNow().power);
     this.touch();
   }
   playMotion(id: keyof typeof TRACES) {
@@ -334,22 +467,78 @@ export class PendantSim {
     this.pose = REST;
     this.note('Wearer is upright again.');
   }
+  /** Changing the flash chip restarts the pendant. */
+  setFlash(mb: number) {
+    this.flashMb = mb;
+    this.reset();
+  }
+
+  /** Real microphone on/off. While on, the simulation runs in real time (speech can't be sped up). */
+  setMicLive(on: boolean) {
+    this.micLive = on;
+    if (on) this.speed = 1;
+    this.note(on ? '🎙️ Laptop microphone connected to the pendant’s mic input (16 kHz).' : 'Laptop microphone disconnected.');
+    this.touch();
+  }
+  /** One 20 ms frame from the laptop microphone. The firmware decides whether the mic is open. */
+  micFrame(pcm: Int16Array) {
+    if (!this.micLive) return;
+    this.core.audio(pcm, this.now);
+    this.drain();
+  }
+  /** The on-device "Hey Svaraa" detector fired (button in the UI, or the browser stand-in). */
+  wakeWord(source = 'simulated detector') {
+    this.log({ who: 'note', title: `🗣️ “Hey Svaraa” (${source})` });
+    this.core.wakeWord(this.now);
+    this.drain();
+    this.touch();
+  }
 
   // ================================================================ phone: link
 
   setInRange(on: boolean) {
     if (on === this.inRange) return;
     this.inRange = on;
-    this.core.link(on, this.now);
     if (on) {
       this.note('📱 Phone in range: connecting over BLE.');
-      this.write(Channel.CONTROL, Uint8Array.of(Op.LINK_READY, this.mtu >> 8, this.mtu & 0xff), 'LINK_READY mtu 185');
+      this.connect();
     } else {
+      this.core.link(false, this.now);
       this.listening = false;
+      this.downloads = [];
+      this.uploads.clear();
       this.note('📵 Phone out of range: the pendant keeps working and queues its events.');
     }
     this.drain();
     this.touch();
+  }
+
+  private connect() {
+    if (this.stateNow().power === 'off') {
+      this.note('Pendant is switched off: nothing to connect to (it is not advertising).');
+      return;
+    }
+    this.core.link(true, this.now);
+    this.write(Channel.CONTROL, Uint8Array.of(Op.LINK_READY, this.mtu >> 8, this.mtu & 0xff), 'LINK_READY mtu 185');
+  }
+
+  /** The phone notices the pendant disappearing (switched off) and coming back (charger). */
+  private watchPower(p: PendantState['power']) {
+    if (p === this.prevPower) return;
+    const was = this.prevPower;
+    this.prevPower = p;
+    if (p === 'off') {
+      this.listening = false;
+      this.status = null;
+      this.downloads = [];
+      this.uploads.clear();
+      this.audio.setBuzzer(false);
+      this.audio.stop();
+      if (this.inRange) this.log({ who: 'phone', title: '📵 Pendant disconnected: it switched itself off' });
+    } else if (was === 'off' && this.inRange) {
+      this.log({ who: 'phone', title: '📱 Pendant is advertising again: reconnecting' });
+      this.later(600, () => this.connect());
+    }
   }
 
   private write(ch: number, data: Uint8Array, title: string) {
@@ -358,26 +547,28 @@ export class PendantSim {
     this.core.write(ch, data, this.now);
   }
 
-  private command(code: number, body: Record<string, unknown>, signed = false) {
+  private command(code: number, body: Record<string, unknown>, signed = false, quiet = false) {
     if (!this.inRange) return;
     const payload = encodeCommand(code, body, signed ? SIM_SIG : undefined);
     const frags = fragment(signed ? FrameKind.SIGNED_COMMAND : FrameKind.COMMAND, ++this.msgId & 0xffff, payload, this.mtu);
-    this.log({
-      who: 'phone',
-      dir: 'down',
-      channel: 'COMMAND',
-      title: `${CMD_NAME[code]}${signed ? ' (signed)' : ''}`,
-      bytes: payload.length,
-      json: body,
-      detail: frags.length > 1 ? `${frags.length} fragments` : undefined,
-    });
+    if (!quiet) {
+      this.log({
+        who: 'phone',
+        dir: 'down',
+        channel: 'COMMAND',
+        title: `${CMD_NAME[code]}${signed ? ' (signed)' : ''}`,
+        bytes: payload.length,
+        json: body,
+        detail: frags.length > 1 ? `${frags.length} fragments` : undefined,
+      });
+    }
     for (const f of frags) this.core.write(Channel.COMMAND, f, this.now);
     this.drain();
   }
 
   private syncPendant() {
     this.command(Cmd.TIME_SYNC, { utc_ms: this.utc() });
-    this.command(Cmd.SETTINGS, { volume_max: 80, library: TRACKS });
+    this.command(Cmd.SETTINGS, { volume_max: 80 });
     this.pushSchedule();
   }
 
@@ -399,6 +590,10 @@ export class PendantSim {
       case 'say':
         this.audio.say(e.text, 'pendant');
         break;
+      case 'clip':
+        // Pre-rendered reminder clip from flash (spoken here by the browser's voice).
+        this.audio.say(e.text, 'pendant');
+        break;
       case 'play':
         this.audio.play();
         break;
@@ -415,7 +610,7 @@ export class PendantSim {
         this.audio.setBuzzer(e.id === 'on');
         break;
       case 'tone':
-        this.audio.tone('find');
+        this.audio.tone(e.id === 'beep' ? 'beep' : 'find');
         break;
       case 'stop_speech':
         this.audio.stopSpeech();
@@ -428,13 +623,26 @@ export class PendantSim {
 
   private onPacket(ch: number, data: Uint8Array) {
     if (!this.inRange) return;
-    if (ch === Channel.CONTROL) {
+    if (ch === Channel.AUDIO_TX) {
+      // [seq u16 BE][ADPCM frame]: decoded on the phone, then (in the real app) sent to the voice socket.
+      if (!this.utt) this.utt = { frames: 0, bytes: 0, pcm: [], started: this.now };
+      this.utt.frames++;
+      this.utt.bytes += data.length;
+      this.utt.pcm.push(decodeAdpcmFrame(data.subarray(2)));
+    } else if (ch === Channel.CONTENT) {
+      const { transferId, offset, data: d } = parseContentPacket(data);
+      const up = this.uploads.get(transferId);
+      if (up && offset + d.length <= up.size) {
+        up.buf.set(d, offset);
+        up.got += d.length;
+      }
+    } else if (ch === Channel.CONTROL) {
       this.log({ who: 'pendant', dir: 'up', channel: 'CONTROL', title: describeControl(data), bytes: data.length });
       this.onControl(data);
     } else if (ch === Channel.STATUS) {
       try {
         this.status = decodeStatus(data);
-        this.log({ who: 'pendant', dir: 'up', channel: 'STATUS', title: `status: ${this.status.phase}, battery ${this.status.battery ?? '?'}%`, bytes: data.length, json: this.status });
+        this.log({ who: 'pendant', dir: 'up', channel: 'STATUS', title: `status: ${this.status.phase}, battery ${this.status.battery ?? '?'}%, ${this.status.power}`, bytes: data.length, json: this.status });
       } catch (err) {
         this.log({ who: 'phone', title: `bad STATUS: ${String(err)}` });
       }
@@ -442,6 +650,10 @@ export class PendantSim {
       try {
         const msg = this.events.accept(data);
         if (!msg) return;
+        if (msg.kind === FrameKind.REPLY) {
+          this.onReply(msg.payload);
+          return;
+        }
         const ev = eventToJson(msg.payload);
         this.log({ who: 'pendant', dir: 'up', channel: 'EVENT', title: ev.kind, bytes: msg.payload.length, json: ev });
         this.ingest(ev);
@@ -459,13 +671,15 @@ export class PendantSim {
         break;
       case Op.WAKE_DETECTED:
         this.listening = true;
-        this.note('🎙️ Pendant is listening. Pick what the wearer says.');
+        this.heard = '';
+        this.utt = null;
+        this.transcriber?.begin();
+        this.note(this.micLive ? '🎙️ Pendant is listening: speak now.' : '🎙️ Pendant is listening. Pick what the wearer says.');
         break;
       case Op.UTTERANCE_END: {
         this.listening = false;
-        const p = this.pendingPhrase;
-        this.pendingPhrase = null;
-        if (p) this.later(400, () => this.understand(p));
+        const frames = (b[1] << 8) | b[2];
+        void this.finishUtterance(frames);
         break;
       }
       case Op.PLAYBACK_INTERRUPT:
@@ -474,21 +688,207 @@ export class PendantSim {
     }
   }
 
+  /** UTTERANCE_END: summarise the audio that arrived, get the words, act on them. */
+  private async finishUtterance(frames: number) {
+    const u = this.utt;
+    this.utt = null;
+    const phrase = this.pendingPhrase;
+    this.pendingPhrase = null;
+    if (frames === 0 && !phrase) {
+      // 0 frames = cancelled (reminder answered with a tap, privacy switch): discard whatever arrived.
+      this.transcriber?.end();
+      this.scriptedTranscript = '';
+      return;
+    }
+    let transcript = '';
+    if (u) {
+      const pcm = new Int16Array(u.pcm.reduce((n, p) => n + p.length, 0));
+      let o = 0;
+      for (const p of u.pcm) {
+        pcm.set(p, o);
+        o += p.length;
+      }
+      const ms = u.frames * STEP_MS;
+      this.log({
+        who: 'pendant',
+        dir: 'up',
+        channel: 'AUDIO_TX',
+        title: `voice: ${u.frames} frames · ${(u.bytes / 1024).toFixed(1)} KB · ${(ms / 1000).toFixed(1)} s (IMA ADPCM 16 kHz, 64 kbit/s)`,
+        bytes: u.bytes,
+        detail: `Each packet: 2-byte sequence + 164-byte ADPCM frame = 166 B, one every 20 ms. The phone decoded ${pcm.length} samples; the real app sends them to the Svaraa voice socket as 16-bit PCM.`,
+      });
+      if (this.scriptedTranscript) {
+        transcript = this.scriptedTranscript;
+      } else if (this.transcriber) {
+        transcript = await this.transcriber.end();
+      }
+      this.scriptedTranscript = '';
+      this.lastUtterance = { frames: u.frames, bytes: u.bytes, pcm, transcript, ms };
+    } else if (this.transcriber && !phrase) {
+      transcript = await this.transcriber.end();
+    }
+    if (phrase) {
+      this.later(400, () => this.understand(phrase));
+    } else if (transcript) {
+      this.heard = transcript;
+      this.log({ who: 'backend', title: `speech-to-text: “${transcript}”`, detail: 'Browser speech recognition (or the scripted test transcript) standing in for the backend.' });
+      const p = intentOf(transcript);
+      this.later(300, () => (p ? this.understand(p) : this.reply(`You said: ${transcript}. In this simulator I only know a few things, like the weather, a riddle, a bhajan, or a message to Anu.`)));
+    } else if (u && frames > 10) {
+      this.later(300, () => this.reply("Sorry, I didn't catch that."));
+    }
+    this.touch();
+    void frames;
+  }
+
+  private onReply(payload: Uint8Array) {
+    const r = decodeReply(payload);
+    const b = r.body;
+    if (r.name === 'content.inventory') {
+      this.inventory = ((b.items as InventoryItem[]) ?? []).map((x) => ({ ...x }));
+      this.log({ who: 'pendant', dir: 'up', channel: 'EVENT', title: `reply: inventory (${this.inventory.length} items on flash)`, bytes: payload.length, json: b });
+      return;
+    }
+    this.log({ who: 'pendant', dir: 'up', channel: 'EVENT', title: `reply: ${String(b.result)} ${String(b.content_id ?? '')}`, bytes: payload.length, json: b });
+    const tid = Number(b.transfer_id);
+    const dl = this.downloads.find((d) => d.tid === tid);
+    switch (b.result) {
+      case 'ready':
+        if (dl) {
+          dl.state = 'sending';
+          dl.offset = Number(b.bytes) || 0;
+          if (dl.offset) this.log({ who: 'phone', title: `resuming ${dl.title} at ${(dl.offset / 1024).toFixed(0)} KB` });
+        }
+        break;
+      case 'bad_offset':
+        if (dl) dl.offset = Number(b.bytes);
+        break;
+      case 'stored':
+      case 'already_stored':
+        if (dl) {
+          this.downloads = this.downloads.filter((d) => d !== dl);
+          const secs = (this.now - dl.started) / 1000;
+          this.log({ who: 'phone', title: `✅ ${dl.title} is on the pendant (${(dl.data.length / 1024).toFixed(0)} KB in ${secs.toFixed(1)} s, ${(dl.data.length / 1024 / Math.max(secs, 0.02)).toFixed(0)} KB/s)` });
+          dl.then?.();
+        }
+        break;
+      case 'no_space':
+      case 'hash_mismatch':
+      case 'incomplete':
+      case 'protected':
+      case 'bad_request':
+        if (dl) {
+          this.downloads = this.downloads.filter((d) => d !== dl);
+          const msg = b.result === 'no_space' ? `not enough space on the pendant (${(Number(b.bytes) / 1024 / 1024).toFixed(1)} MB free)` : String(b.result);
+          this.log({ who: 'phone', title: `❌ ${dl.title}: ${msg}` });
+          if (dl.kind === 'track') this.card('amber', `Couldn’t copy ${dl.title.replace(/ \(placeholder drone\)/, '')}`, msg);
+        }
+        break;
+      case 'sending':
+        break;
+      case 'sent': {
+        const up = this.uploads.get(tid);
+        if (!up) break;
+        this.uploads.delete(tid);
+        const ok = up.got === up.size && toHexString(sha256(up.buf)) === b.detail;
+        this.log({ who: 'phone', title: `voice note received: ${(up.size / 1024).toFixed(1)} KB, SHA-256 ${ok ? 'matches' : 'MISMATCH'}` });
+        if (!ok) break;
+        const pcm = decodeAdpcmStream(up.buf);
+        const audioId = ++this.seq;
+        this.audioStore.set(audioId, pcm);
+        const text = this.noteTranscripts.get(up.noteId) ?? '';
+        this.log({ who: 'backend', title: `stored voice note (${(pcm.length / 16000).toFixed(1)} s of audio${text ? `, transcript “${text}”` : ''})` });
+        this.notes.push({ id: ++this.seq, text: text ? `“${text}” (voice note)` : `Voice note, ${(pcm.length / 16000).toFixed(0)} s (transcribed on the backend)`, status: 'pending_review', audioId });
+        this.card('info', 'Voice message from Amma', `Recorded on the pendant while the phone was away${text ? `: “${text}”` : '.'}`, undefined, undefined, audioId);
+        this.command(Cmd.NOTE_DELETE, { note_id: uuidToBytes(up.noteId) });
+        break;
+      }
+    }
+    this.touch();
+  }
+
+  // ================================================================ content copies (phone -> pendant flash)
+
+  /** Copy a bhajan or reminder clip into pendant flash: content.begin, CONTENT packets, content.commit. */
+  copyContent(contentId: string, kind: 'track' | 'reminder_clip', title: string, size: number, durationMs: number, then?: () => void) {
+    if (!this.inRange || this.stateNow().power === 'off') return;
+    if (this.downloads.some((d) => d.contentId === contentId)) return;
+    const data = fillerBytes(contentId, size);
+    const tid = ++this.tid & 0xffff;
+    this.downloads.push({ tid, contentId, kind, title, data, offset: 0, state: 'begin', started: this.now, then });
+    this.command(Cmd.CONTENT_BEGIN, {
+      transfer_id: tid,
+      content_id: contentId,
+      kind,
+      title,
+      size,
+      sha256: sha256(data),
+      codec: kind === 'track' ? 'opus-24k' : 'opus-16k',
+      duration_ms: durationMs,
+    });
+  }
+
+  copyTrack(trackId: string, then?: () => void) {
+    const t = CATALOG.find((x) => x.track_id === trackId);
+    if (!t) return;
+    this.copyContent(t.track_id, 'track', t.title, trackBytes(t.minutes), t.minutes * 60_000, then);
+  }
+
+  deleteContent(contentId: string) {
+    this.command(Cmd.CONTENT_DELETE, { content_id: contentId });
+  }
+
+  private pumpDownloads() {
+    if (!this.inRange) return;
+    const dl = this.downloads.find((d) => d.state === 'sending');
+    if (!dl) return;
+    for (let k = 0; k < DOWNLOAD_PACKETS_PER_STEP && dl.offset < dl.data.length; k++) {
+      const len = Math.min(CONTENT_CHUNK, dl.data.length - dl.offset);
+      this.core.write(Channel.CONTENT, contentPacket(dl.tid, dl.offset, dl.data.subarray(dl.offset, dl.offset + len)), this.now);
+      dl.offset += len;
+    }
+    this.drain();
+    if (dl.offset >= dl.data.length && dl.state === 'sending') {
+      dl.state = 'commit';
+      this.log({
+        who: 'phone',
+        dir: 'down',
+        channel: 'CONTENT',
+        title: `${dl.title}: ${Math.ceil(dl.data.length / CONTENT_CHUNK)} packets · ${(dl.data.length / 1024).toFixed(0)} KB`,
+        bytes: dl.data.length,
+        detail: 'Write without response: [transfer_id u16 LE][offset u32 LE][up to 176 bytes]. The pendant hashes as it writes to flash.',
+      });
+      this.command(Cmd.CONTENT_COMMIT, { transfer_id: dl.tid });
+    }
+  }
+
   // ================================================================ voice (phone + cloud side)
 
-  /** The wearer says one of the phrases while the pendant is listening. */
+  /** The wearer says one of the phrases while the pendant is listening (no audio: simulated speech). */
   speak(phraseId: string) {
     const p = PHRASES.find((x) => x.id === phraseId);
-    if (!p || this.stateNow().voice !== 'listening') return;
+    const v = this.stateNow().voice;
+    if (!p || v !== 'listening') return;
     this.pendingPhrase = p;
-    this.log({ who: 'note', title: `🗣️ Wearer: “${p.text}”`, detail: 'Simulated speech: audio frames are not modelled here; the phrase is handed to the phone.' });
+    this.log({ who: 'note', title: `🗣️ Wearer: “${p.text}”`, detail: 'Simulated speech: the phrase is handed to the phone instead of recognised audio.' });
     this.core.voiceEnd(Math.max(10, Math.round(p.text.length * 2.5)), this.now);
     this.drain();
     this.touch();
   }
 
+  /**
+   * Headless/scripted speech with real audio frames: synthetic voiced audio goes through the pendant's
+   * microphone input (ADPCM, AUDIO_TX or flash), and `text` stands in for what speech-to-text would return.
+   */
+  speakAudio(text: string, ms = 1800) {
+    this.scriptedTranscript = text;
+    this.scripted = [...syntheticSpeech(ms), ...Array.from({ length: 80 }, () => new Int16Array(320))];
+    this.log({ who: 'note', title: `🗣️ Wearer (audio): “${text}”`, detail: 'Synthetic voiced audio through the firmware microphone input; the text stands in for speech-to-text.' });
+  }
+
   /** Phone reply played on the pendant: AUDIO_RX frames, then PLAYBACK_END. */
   private reply(text: string, then?: () => void) {
+    if (!this.inRange) return;
     this.write(Channel.AUDIO_RX, Uint8Array.of(0, 0, 0, 0), 'reply audio (frames start)');
     this.drain();
     this.audio.say(text, 'phone', () => {
@@ -497,6 +897,10 @@ export class PendantSim {
       this.drain();
       then?.();
     });
+  }
+
+  private onPendant(trackId: string) {
+    return this.inventory.some((i) => i.content_id === trackId && i.complete);
   }
 
   private understand(p: Phrase) {
@@ -516,9 +920,19 @@ export class PendantSim {
         );
         break;
       }
-      case 'bhajan':
-        this.reply('Playing Hanuman Chalisa.', () => this.command(Cmd.RECITE_PLAY, TRACKS[1]));
+      case 'bhajan': {
+        const t = CATALOG.find((c) => c.match.test(p.text)) ?? CATALOG[1];
+        const name = t.title.replace(/ \(placeholder drone\)/, '');
+        if (this.onPendant(t.track_id)) {
+          this.reply(`Playing ${name}.`, () => this.command(Cmd.RECITE_PLAY, { track_id: t.track_id, title: t.title }));
+        } else {
+          const secs = Math.round(trackBytes(t.minutes) / (DOWNLOAD_PACKETS_PER_STEP * CONTENT_CHUNK * (1000 / STEP_MS)));
+          this.reply(`${name} isn't on your pendant yet. I'm copying it now; it will start in about ${secs} seconds.`, () =>
+            this.copyTrack(t.track_id, () => this.command(Cmd.RECITE_PLAY, { track_id: t.track_id, title: t.title })),
+          );
+        }
         break;
+      }
       case 'riddle':
         this.askedRiddle = true;
         this.reply("Here's a riddle. I speak without a mouth and hear without ears. I have no body, but I come alive with the wind. What am I?");
@@ -527,15 +941,21 @@ export class PendantSim {
         this.reply(this.askedRiddle ? "Yes! It's an echo. Well done!" : 'Shall I tell you a riddle first? Just ask.');
         this.askedRiddle = false;
         break;
-      case 'remember':
-        this.notes.push({ id: ++this.seq, text: 'Doctor said: walk 20 minutes every evening.', status: 'pending_review' });
-        this.reply("I've noted that: walk twenty minutes every evening. It's waiting for your review before I keep it.");
-        this.card('info', 'New note from Amma (pending review)', '“Doctor said: walk 20 minutes every evening.”');
+      case 'remember': {
+        const fixed = p.text === PHRASES.find((x) => x.id === 'remember')!.text;
+        const what = fixed ? 'Doctor said: walk 20 minutes every evening.' : p.text.replace(/^(please )?(remember|note( that)?|yaad rakhna)[:,]?\s*/i, '');
+        this.notes.push({ id: ++this.seq, text: what, status: 'pending_review' });
+        this.reply(`I've noted that: ${what} It's waiting for your review before I keep it.`);
+        this.card('info', 'New note from Amma (pending review)', `“${what}”`);
         break;
-      case 'tell_daughter':
-        this.reply("I've sent Anu: I am fine.");
-        this.card('green', 'Message from Amma', '“I am fine.” (sent by voice from the pendant)');
+      }
+      case 'tell_daughter': {
+        const fixed = p.text === PHRASES.find((x) => x.id === 'tell_daughter')!.text;
+        const msg = fixed ? 'I am fine.' : p.text.replace(/^.*?\b(daughter|anu|beti|son|family)\b\s*(that)?\s*/i, '') || p.text;
+        this.reply(`I've sent Anu: ${msg}`);
+        this.card('green', 'Message from Amma', `“${msg}” (sent by voice from the pendant)`);
         break;
+      }
       case 'weather':
         this.reply("It's 24 degrees and sunny in Delhi today, with a cool breeze in the evening.");
         break;
@@ -615,9 +1035,40 @@ export class PendantSim {
         this.card('info', p.state === 'on' ? 'Pendant microphone switched off' : 'Pendant microphone switched on');
         break;
       case 'device.heartbeat':
-        if (typeof p.battery_percent === 'number' && p.battery_percent <= 15) this.card('amber', 'Pendant battery low', `${Math.round(p.battery_percent)}% — please remind Amma to charge it.`);
+        if (typeof p.battery_percent === 'number' && p.battery_percent <= 20) {
+          this.card(p.battery_percent <= 10 ? 'amber' : 'info', 'Pendant battery low', `${Math.round(p.battery_percent)}% — please remind Amma to charge it.`);
+        }
         break;
+      case 'device.power_off':
+        if (p.reason === 'battery_empty') {
+          this.card('red', 'Pendant switched off: battery empty', 'Amma is not protected until the pendant is charged. Please call her.');
+        } else {
+          this.card('info', 'Pendant switched off (storage mode)', `By ${String(p.by ?? 'the family app')}. It turns on again when placed on the charger.`);
+        }
+        break;
+      case 'device.power_on':
+        this.card('green', 'Pendant is on again', p.previous_off_reason === 'battery_empty' ? 'Charging after the battery ran out.' : 'Placed on the charger.');
+        break;
+      case 'voice_note.recorded': {
+        // Fetch the audio from the pendant (CONTENT notifications), then upload and delete it there.
+        const tid = ++this.tid & 0xffff;
+        const size = Number(p.bytes);
+        const noteId = String(p.note_id);
+        if (this.scriptedNote) this.noteTranscripts.set(noteId, this.scriptedNote);
+        this.scriptedNote = '';
+        this.uploads.set(tid, { tid, noteId, size, buf: new Uint8Array(size), got: 0 });
+        this.command(Cmd.NOTE_FETCH, { note_id: uuidToBytes(noteId), transfer_id: tid });
+        break;
+      }
     }
+  }
+
+  private scriptedNote = '';
+  /** Scripted offline voice note: the audio is recorded by the firmware; `text` is the backend transcript. */
+  recordNoteAudio(text: string, ms = 2400) {
+    this.scriptedNote = text;
+    this.scripted = [...syntheticSpeech(ms), ...Array.from({ length: 80 }, () => new Int16Array(320))];
+    this.log({ who: 'note', title: `🗣️ Wearer (audio, phone away): “${text}”` });
   }
 
   private phoneLocation(incident: string) {
@@ -683,10 +1134,17 @@ export class PendantSim {
     this.command(Cmd.FIND_PENDANT, {});
   }
 
-  /** Family adds a reminder (Svaraa API → schedule → phone → pendant). */
+  /** Family app: storage mode (switch off). Signed by the backend, relayed by the phone. */
+  switchOff() {
+    this.log({ who: 'family', title: `${GUARDIAN} switched the pendant off (storage mode)` });
+    this.command(Cmd.POWER_OFF, { by: GUARDIAN }, true);
+  }
+
+  /** Family adds a reminder (Svaraa API → schedule + spoken clip → phone → pendant). */
   addReminder(text: string, inMs: number, repeat = true) {
     const due = this.utc() + inMs;
-    this.schedule.push({ reminder_id: uuid4(), text, due_at: due, repeat_until_confirmed: repeat });
+    const clip_id = `clip-${hash32(text).toString(16)}`;
+    this.schedule.push({ reminder_id: uuid4(), text, due_at: due, repeat_until_confirmed: repeat, clip_id });
     this.schedule.sort((a, b) => a.due_at - b.due_at);
     this.log({ who: 'family', title: `added reminder “${text}” for ${new Date(due).toLocaleTimeString('en-IN')}` });
     this.pushSchedule();
@@ -694,9 +1152,14 @@ export class PendantSim {
 
   private pushSchedule() {
     const horizon = this.utc() + 48 * 3600_000;
-    const items = this.schedule
-      .filter((s) => s.due_at > this.utc() - 30 * 60_000 && s.due_at <= horizon)
-      .map((s) => ({ reminder_id: uuidToBytes(s.reminder_id), due_at: s.due_at, text: s.text, repeat_until_confirmed: s.repeat_until_confirmed }));
+    const upcoming = this.schedule.filter((s) => s.due_at > this.utc() - 30 * 60_000 && s.due_at <= horizon);
+    // The backend renders each reminder's speech once; the phone copies clips the pendant lacks.
+    for (const s of upcoming) {
+      if (!this.inventory.some((i) => i.content_id === s.clip_id && i.complete)) {
+        this.copyContent(s.clip_id, 'reminder_clip', `Reminder clip: ${s.text.slice(0, 32)}`, clipBytes(s.text), clipMs(s.text));
+      }
+    }
+    const items = upcoming.map((s) => ({ reminder_id: uuidToBytes(s.reminder_id), due_at: s.due_at, text: s.text, repeat_until_confirmed: s.repeat_until_confirmed, clip_id: s.clip_id }));
     this.command(Cmd.REMINDER_SCHEDULE, { version: `v${this.schedule.length}`, items });
   }
 
@@ -733,7 +1196,7 @@ export class PendantSim {
   }
   /** Answer while the pendant is already listening (e.g. the voice window a reminder opens). */
   async answer(phraseId: string) {
-    for (let i = 0; i < 50 && this.stateNow().voice !== 'listening'; i++) await this.wait(100);
+    for (let i = 0; i < 100 && this.stateNow().voice !== 'listening'; i++) await this.wait(100);
     await this.wait(1500);
     this.speak(phraseId);
     await this.wait(300);
@@ -744,14 +1207,28 @@ export class PendantSim {
     const started = performance.now();
     while (performance.now() - started < maxMs) {
       await new Promise((r) => window.setTimeout(r, 150));
-      const busy = this.caption.text !== '' || this.stateNow().voice !== 'idle' || this.pendingPhrase !== null;
+      const busy = this.caption.text !== '' || this.stateNow().voice !== 'idle' || this.pendingPhrase !== null || this.scripted.length > 0;
       quiet = busy ? 0 : quiet + 150;
       if (quiet >= 700) return;
     }
   }
+  /** Waits (sim time) until a predicate holds. */
+  async until(pred: () => boolean, maxMs = 120_000) {
+    for (let t = 0; t < maxMs && !pred(); t += 250) await this.wait(250);
+  }
   openIncident(): string | undefined {
     for (const [id, inc] of this.incidents) if (inc.open) return id;
     return undefined;
+  }
+  hasOnPendant(contentId: string) {
+    return this.onPendant(contentId);
+  }
+  playAudio(audioId: number) {
+    const pcm = this.audioStore.get(audioId);
+    if (pcm) this.audio.playPcm(pcm);
+  }
+  playLastUtterance() {
+    if (this.lastUtterance) this.audio.playPcm(this.lastUtterance.pcm);
   }
 
   // ================================================================ timeline
@@ -763,9 +1240,13 @@ export class PendantSim {
     this.narration = text;
     this.note(`▶ ${text}`);
   }
+  setHeard(text: string) {
+    this.heard = text;
+    this.dirty = true;
+  }
 
-  private card(tone: FamilyCard['tone'], title: string, body?: string, incidentId?: string, actions?: FamilyCard['actions']) {
-    this.family.unshift({ id: ++this.seq, t: this.now, tone, title, body, incidentId, actions });
+  private card(tone: FamilyCard['tone'], title: string, body?: string, incidentId?: string, actions?: FamilyCard['actions'], audioId?: number) {
+    this.family.unshift({ id: ++this.seq, t: this.now, tone, title, body, incidentId, actions, audioId });
     this.family = this.family.slice(0, 40);
   }
 
@@ -790,10 +1271,21 @@ export class PendantSim {
       backend: this.backend.slice(),
       family: this.family.slice(),
       notes: this.notes.slice(),
-      phone: { inRange: this.inRange, listening: this.listening, status: this.status, autoAck: this.autoAck },
+      phone: {
+        inRange: this.inRange,
+        listening: this.listening,
+        status: this.status,
+        autoAck: this.autoAck,
+        micLive: this.micLive,
+        heard: this.heard,
+        downloads: this.downloads.map((d) => ({ contentId: d.contentId, title: d.title, kind: d.kind, offset: d.offset, size: d.data.length })),
+        inventory: this.inventory.slice(),
+      },
+      lastUtterance: this.lastUtterance,
       motion: this.motion ? { id: this.motion.trace.id, label: this.motion.trace.label } : null,
       narration: this.narration,
       schedule: this.schedule,
+      flashMb: this.flashMb,
     };
     return this.snapshotCache;
   }

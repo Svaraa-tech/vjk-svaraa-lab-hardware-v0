@@ -61,7 +61,10 @@
         "reminder.responded",
         "privacy.changed",
         "recite.session",
-        "device.fault"
+        "device.fault",
+        "device.power_off",
+        "device.power_on",
+        "voice_note.recorded"
       ]
     },
     "occurred_at": {
@@ -866,6 +869,145 @@
               "detail": {
                 "type": "string",
                 "maxLength": 200
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "device.power_off"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "reason",
+              "by",
+              "battery_percent"
+            ],
+            "properties": {
+              "reason": {
+                "enum": [
+                  "ship_mode",
+                  "battery_empty"
+                ]
+              },
+              "by": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 64,
+                "description": "Who switched it off (ship_mode); null for battery_empty."
+              },
+              "battery_percent": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 100
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "device.power_on"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "reason",
+              "previous_off_reason",
+              "battery_percent"
+            ],
+            "properties": {
+              "reason": {
+                "enum": [
+                  "charger"
+                ]
+              },
+              "previous_off_reason": {
+                "enum": [
+                  "ship_mode",
+                  "battery_empty",
+                  null
+                ]
+              },
+              "battery_percent": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 100
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "voice_note.recorded"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "note_id",
+              "duration_ms",
+              "bytes",
+              "codec",
+              "sha256"
+            ],
+            "properties": {
+              "note_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "duration_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 60000
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "codec": {
+                "enum": [
+                  "ima-adpcm-16k",
+                  "opus-16k"
+                ]
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
               }
             }
           }

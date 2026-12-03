@@ -14,12 +14,23 @@ constexpr uint64_t kReminderWindowMs = 60'000;     // time to answer a ringing r
 constexpr int64_t kReminderRepeatMs = 5 * 60'000;  // server contract: 3 tries, 5 min apart
 constexpr int64_t kSnoozeMs = 10 * 60'000;
 constexpr uint8_t kReminderMaxAttempts = 3;
-constexpr uint64_t kListenTimeoutMs = 10'000;
+constexpr uint64_t kListenTimeoutMs = 10'000;     // hard cap on one spoken request
+constexpr uint64_t kNoteMaxMs = 30'000;           // offline voice note
 constexpr uint64_t kResendMs = 20'000;
 constexpr uint64_t kHeartbeatMs = 15 * 60'000;
+constexpr uint64_t kRestHeartbeatMs = 60 * 60'000;
 constexpr uint64_t kBuzzerMs = 30'000;
 constexpr size_t kOutboxCapacity = 64;
-constexpr float kLowBatteryPct = 15.f;
+constexpr float kBatteryWarnPct = 20.f;           // "please charge me today"
+constexpr float kLowBatteryPct = 10.f;            // "battery low" + red status dot
+constexpr float kEmptyBatteryPct = 3.f;           // tell the family, then switch off cleanly
+constexpr uint64_t kRestAfterMs = 30 * 60'000;    // no movement for 30 min -> resting (low power)
+constexpr float kMotionMg = 80.f;                 // movement that counts as "picked up / moving"
+constexpr uint64_t kPowerOffDelayMs = 4000;       // time to say goodbye and send device.power_off
+constexpr size_t kUploadPacketsPerTick = 6;       // ≈ 50 KB/s at MTU 185 with 20 ms ticks
+constexpr uint32_t kNoteBytesPerSec = 8200;       // IMA ADPCM 16 kHz (Opus 16 kbit/s would be 2000)
+
+uint64_t clip_ms_for(const std::string& text) { return 1200 + 65 * static_cast<uint64_t>(text.size()); }
 
 constexpr Rgb kOff{0, 0, 0}, kRed{255, 0, 0}, kGreen{0, 200, 70}, kAmber{255, 140, 0},
     kBlue{40, 110, 255}, kSaffron{255, 120, 20}, kWhite{210, 210, 210}, kMagenta{220, 0, 200},
@@ -98,6 +109,9 @@ const char* kind_name(Kind k) {
     case Kind::PrivacyChanged: return "privacy.changed";
     case Kind::ReciteSession: return "recite.session";
     case Kind::DeviceFault: return "device.fault";
+    case Kind::PowerOff: return "device.power_off";
+    case Kind::PowerOn: return "device.power_on";
+    case Kind::VoiceNoteRecorded: return "voice_note.recorded";
   }
   return "unknown";
 }
@@ -113,8 +127,26 @@ std::string Pendant::uuid_str(const Uuid& u) {
   return s;
 }
 
-Pendant::Pendant(uint64_t seed, std::string device_id) : rng_(seed), device_id_(std::move(device_id)) {
-  library_.push_back({"sim-morning-bhajan", "Morning bhajan (placeholder drone)"});
+Pendant::Pendant(uint64_t seed, std::string device_id, uint32_t flash_mb)
+    : rng_(seed), device_id_(std::move(device_id)), flash_(flash_mb) {
+  // Factory image: one bhajan (5 min, Opus 24 kbit/s ≈ 900 KB) and the fixed voice prompts.
+  StoredItem t;
+  t.id = "sim-morning-bhajan";
+  t.part = Part::Library;
+  t.title = "Morning bhajan (placeholder drone)";
+  t.codec = "opus-24k";
+  t.size = t.received = 900'000;
+  t.duration_ms = 300'000;
+  t.complete = t.factory = true;
+  flash_.allocate(std::move(t));
+  flash_.set_fixed_used(Part::Prompts, 420 * KB);  // ~50 prompts × 3 s, Opus 16 kbit/s
+  flash_.set_fixed_used(Part::Settings, 8 * KB);
+  flash_.set_fixed_used(Part::Logs, 16 * KB);
+}
+
+bool Pendant::sos_busy() const {
+  const Phase p = core_.state().phase;
+  return active(p) || p == Phase::Prealert;
 }
 
 Uuid Pendant::new_uuid() {
@@ -133,9 +165,12 @@ void Pendant::boot(uint64_t now, bool button_down) {
   button_.on_boot(button_down);
   log("boot " + uuid_str(boot_id_) + " fw " + kFirmwareVersion + (button_down ? " (button held at boot: ignored until released)" : ""));
   last_heartbeat_ = now;
+  last_motion_ = now;
 }
 
 void Pendant::button(bool down, uint64_t now) {
+  if (power_ == Power::Off) return;  // fully off: only the charger wakes it
+  if (power_ == Power::Resting) wake_from_rest("button", now);
   const Gesture g = button_.set(down, now);
   if (down) hold_tick_mark_ = 0;
   if (g != Gesture::None) on_gesture(g, now);
@@ -144,10 +179,10 @@ void Pendant::button(bool down, uint64_t now) {
 void Pendant::privacy(bool on, uint64_t now) {
   if (on == privacy_) return;
   privacy_ = on;
-  if (on && voice_ == Voice::Listening) {
-    send_control({UtteranceEnd, 0, 0});
-    voice_ = Voice::Idle;
-  }
+  if (power_ == Power::Off) return;  // the switch is physical; the state is read again at power-on
+  // The switch cuts the microphone: whatever was being captured stops now and is not sent or kept.
+  if (on && voice_ == Voice::Listening) end_utterance("privacy switch", now, true);
+  if (on && voice_ == Voice::Recording) finish_note(false, now);
   say(on ? "privacy_on" : "privacy_off", on ? "Microphone is off." : "Microphone is on.");
   haptic("tick");
   cbor::Writer w;
@@ -159,38 +194,66 @@ void Pendant::privacy(bool on, uint64_t now) {
 }
 
 void Pendant::accel(float ax, float ay, float az, uint64_t now) {
+  if (power_ == Power::Off) return;
   ax_ = ax; ay_ = ay; az_ = az;
+  // Movement tracking for resting mode (on hardware: the IMU's wake-on-motion interrupt).
+  const float d = std::fabs(ax - rest_ax_) + std::fabs(ay - rest_ay_) + std::fabs(az - rest_az_);
+  if (d > kMotionMg) {
+    rest_ax_ = ax; rest_ay_ = ay; rest_az_ = az;
+    last_motion_ = now;
+    if (power_ == Power::Resting) wake_from_rest("movement", now);
+  }
   if (fall_.on_accel(now, ax, ay, az)) on_fall(now);
 }
 
 void Pendant::altitude(float m) { fall_.on_altitude(m); }
 
 void Pendant::battery(float percent, bool charging, uint64_t now) {
+  const bool was_charging = charging_;
   battery_ = percent;
   charging_ = charging;
-  if (charging || percent > kLowBatteryPct + 5.f) low_battery_warned_ = false;
-  if (!charging && percent <= kLowBatteryPct && !low_battery_warned_) {
-    low_battery_warned_ = true;
-    say("battery_low", "Battery is low. Please put me on the charger.");
-    haptic("double");
-    heartbeat(now);
+  if (power_ == Power::Off) {
+    if (charging && !was_charging) power_on("charger", now);
+    return;
   }
+  if (charging && power_ == Power::Resting) wake_from_rest("charger", now);
+  if (charging || percent > kBatteryWarnPct + 5.f) battery_warn_level_ = 0;
+  if (!charging && power_ != Power::PoweringOff) {
+    if (percent <= kEmptyBatteryPct) {
+      begin_power_off("battery_empty", "", now);
+      return;
+    }
+    if (percent <= kLowBatteryPct && battery_warn_level_ < 2) {
+      battery_warn_level_ = 2;
+      say("battery_low", "Battery is low. Please put me on the charger now.");
+      haptic("double");
+      heartbeat(now);
+    } else if (percent <= kBatteryWarnPct && battery_warn_level_ < 1) {
+      battery_warn_level_ = 1;
+      say("battery_20", "Battery is at twenty percent. Please charge me today.");
+      haptic("tick");
+      heartbeat(now);
+    }
+  }
+  low_battery_warned_ = battery_warn_level_ >= 2;
   notify_status(false);
 }
 
 void Pendant::link(bool connected, uint64_t now) {
+  if (power_ == Power::Off) return;  // not advertising
   if (connected == connected_) return;
   connected_ = connected;
   if (!connected) {
     link_ready_ = false;
     mtu_ = 23;
-    if (voice_ != Voice::Idle) { voice_ = Voice::Idle; effects_.push_back({"stop_speech", "", ""}); }
+    if (voice_ == Voice::Listening || voice_ == Voice::Speaking) cancel_voice(now);
     for (auto& it : outbox_) it.sent = false;  // resend everything unconfirmed on the next link
+    downloads_.clear();                         // the phone restarts (or resumes) transfers after reconnecting
+    uploads_.clear();
     log("link down: " + std::to_string(outbox_.size()) + " event(s) held in the outbox");
   } else {
     log("link up (waiting for LINK_READY)");
   }
-  (void)now;
 }
 
 void Pendant::ble_write(uint8_t channel, const uint8_t* p, size_t n, uint64_t now) {
@@ -203,6 +266,7 @@ void Pendant::ble_write(uint8_t channel, const uint8_t* p, size_t n, uint64_t no
         log("reply audio dropped: SOS owns the speaker");
         return;
       }
+      if (voice_ == Voice::Recording) return;
       voice_ = Voice::Speaking;
       log("reply audio started (AUDIO_RX)");
     }
@@ -211,18 +275,246 @@ void Pendant::ble_write(uint8_t channel, const uint8_t* p, size_t n, uint64_t no
     const char* err = nullptr;
     if (rx_.accept(p, n, m, err)) on_command(m, now);
     else if (err) log(std::string("command frame rejected: ") + err);
+  } else if (channel == ContentCh) {
+    on_content(p, n, now);
   }
+}
+
+// ------------------------------------------------------------------ microphone
+
+void Pendant::audio(const int16_t* pcm, size_t n, uint64_t now) {
+  if (power_ == Power::Off || privacy_) return;  // privacy: the mic is unpowered, nothing is captured
+  if (voice_ != Voice::Listening && voice_ != Voice::Recording) return;
+  if (now < mic_open_at_) return;                // a prompt is still playing (half duplex: no echo capture)
+  if (voice_ == Voice::Recording && !beeped_) { beeped_ = true; effects_.push_back({"tone", "beep", ""}); }
+  audio_seen_ = true;
+  const auto frame = enc_.encode(pcm, n);
+  ++utt_frames_;
+  if (voice_ == Voice::Listening) {
+    if (linked()) {
+      std::vector<uint8_t> pkt;
+      pkt.reserve(frame.size() + 2);
+      pkt.push_back(static_cast<uint8_t>(audio_seq_ >> 8));
+      pkt.push_back(static_cast<uint8_t>(audio_seq_));
+      pkt.insert(pkt.end(), frame.begin(), frame.end());
+      packets_.push_back({AudioTx, std::move(pkt)});
+      ++audio_seq_;
+    }
+  } else {
+    StoredItem* note = flash_.find(note_id_);
+    if (!note || note->data.size() + frame.size() > note->size) { finish_note(true, now); return; }
+    note->data.insert(note->data.end(), frame.begin(), frame.end());
+    note->received = static_cast<uint32_t>(note->data.size());
+  }
+  switch (vad_.frame(pcm, n)) {
+    case audio::VoiceActivity::Result::Ended:
+      if (voice_ == Voice::Recording) finish_note(true, now);
+      else end_utterance("silence", now);
+      break;
+    case audio::VoiceActivity::Result::NothingHeard:
+      if (voice_ == Voice::Recording) finish_note(false, now);
+      else end_utterance("nothing heard", now);
+      break;
+    default: break;
+  }
+}
+
+void Pendant::wake_word(uint64_t now) {
+  if (power_ == Power::Off) return;
+  if (privacy_) { log("wake word: ignored, microphone switched off"); return; }
+  if (power_ == Power::Resting) wake_from_rest("wake word", now);
+  if (sos_busy()) { log("wake word: ignored during SOS / fall check"); return; }
+  if (voice_ == Voice::Listening || voice_ == Voice::Recording) return;
+  log("wake word \"Hey Svaraa\" detected");
+  if (voice_ == Voice::Speaking) {
+    send_control({PlaybackInterrupt});
+    voice_ = Voice::Idle;
+    effects_.push_back({"stop_speech", "", ""});
+  }
+  for (const auto& r : reminders_) {
+    if (r.st == Reminder::St::Ringing) { open_mic(now, 0, "wake word during reminder"); return; }
+  }
+  if (playing_) stop_recite("wake_word", now);
+  talk(now);
+}
+
+void Pendant::open_mic(uint64_t now, uint64_t delay_ms, const char* why) {
+  voice_ = Voice::Listening;
+  voice_started_ = now;
+  mic_open_at_ = now + delay_ms;
+  enc_.reset();
+  vad_.reset();
+  utt_frames_ = 0;
+  audio_seen_ = false;
+  send_control({WakeDetected});
+  log(std::string("listening (WAKE_DETECTED): ") + why);
+}
+
+void Pendant::end_utterance(const char* why, uint64_t now, bool cancelled) {
+  if (voice_ != Voice::Listening) return;
+  // frames = 0 tells the phone the request was cancelled (privacy switch, reminder answered): drop it.
+  const uint16_t f = cancelled ? 0 : utt_frames_;
+  send_control({UtteranceEnd, static_cast<uint8_t>(f >> 8), static_cast<uint8_t>(f)});
+  voice_ = Voice::Idle;
+  log(std::string("utterance end: ") + why + " (" + std::to_string(utt_frames_) + " audio frames, " +
+      std::to_string(utt_frames_ * 20) + " ms)");
+  (void)now;
+}
+
+void Pendant::cancel_voice(uint64_t now) {
+  if (voice_ == Voice::Recording) { finish_note(true, now); return; }  // keep what was said
+  if (voice_ != Voice::Idle) { voice_ = Voice::Idle; effects_.push_back({"stop_speech", "", ""}); }
 }
 
 void Pendant::voice_end(uint16_t frames, uint64_t now) {
   if (voice_ != Voice::Listening) return;
-  send_control({UtteranceEnd, static_cast<uint8_t>(frames >> 8), static_cast<uint8_t>(frames)});
+  if (!audio_seen_) utt_frames_ = frames;  // with real audio the frame count is what was actually sent
+  end_utterance("speech ended (simulated)", now);
+}
+
+// Offline voice note: the phone is away, so the request is recorded to flash and handed over later.
+void Pendant::start_note(uint64_t now) {
+  const uint32_t want = static_cast<uint32_t>(kNoteMaxMs / 1000) * kNoteBytesPerSec;
+  if (flash_.free_bytes(Part::Notes) < sectors(want)) {
+    say("notes_full", "Your phone is away and my message memory is full. Hold the button if you need help.");
+    haptic("no");
+    return;
+  }
+  StoredItem n;
+  note_uuid_ = new_uuid();
+  n.id = uuid_str(note_uuid_);
+  n.part = Part::Notes;
+  n.title = "Voice note";
+  n.codec = "ima-adpcm-16k";
+  n.size = want;
+  StoredItem* it = flash_.allocate(std::move(n));
+  if (!it) return;
+  note_id_ = it->id;
+  voice_ = Voice::Recording;
+  voice_started_ = now;
+  beeped_ = false;
+  enc_.reset();
+  vad_.reset();
+  utt_frames_ = 0;
+  audio_seen_ = false;
+  const std::string prompt = "Your phone is away. I will record a message. Speak after the beep.";
+  say("note_prompt", prompt);
+  mic_open_at_ = now + clip_ms_for(prompt);
+  log("phone away: recording a voice note to flash (" + note_id_.substr(0, 8) + ")");
+}
+
+void Pendant::finish_note(bool keep, uint64_t now) {
+  if (voice_ != Voice::Recording) return;
   voice_ = Voice::Idle;
-  log("utterance end (" + std::to_string(frames) + " frames)");
-  (void)now;
+  StoredItem* it = flash_.find(note_id_);
+  if (!it) return;
+  if (!keep || !vad_.heard_speech() || it->data.empty()) {
+    flash_.remove(note_id_);
+    if (!privacy_) say("note_empty", "I didn't hear anything, so I didn't save a message.");
+    log("voice note discarded");
+    note_id_.clear();
+    return;
+  }
+  // Shrink the reservation to what was recorded and seal it with its hash.
+  it->size = it->received = static_cast<uint32_t>(it->data.size());
+  it->duration_ms = static_cast<uint32_t>(utt_frames_) * 20;
+  it->running.reset();
+  it->running.update(it->data.data(), it->data.size());
+  it->sha = it->running.finish();
+  it->complete = true;
+  say("note_saved", "Saved. I'll send your message when the phone is back.");
+  haptic("double");
+  static const char* hex = "0123456789abcdef";
+  std::string sha;
+  for (uint8_t b : it->sha) { sha += hex[b >> 4]; sha += hex[b & 15]; }
+  cbor::Writer w;
+  w.map(5);
+  w.key("note_id"); w.bytes(note_uuid_.data(), 16);
+  w.key("duration_ms"); w.uint(it->duration_ms);
+  w.key("bytes"); w.uint(it->size);
+  w.key("codec"); w.text(it->codec);
+  w.key("sha256"); w.text(sha);
+  log("voice note saved: " + std::to_string(it->duration_ms) + " ms, " + std::to_string(it->size) + " B");
+  emit(Kind::VoiceNoteRecorded, w.out, now, false);
+  note_id_.clear();
+}
+
+// ------------------------------------------------------------------ power
+
+void Pendant::wake_from_rest(const char* why, uint64_t now) {
+  if (power_ != Power::Resting) return;
+  power_ = Power::Active;
+  last_motion_ = now;
+  log(std::string("awake (") + why + ")");
+  notify_status(false);
+}
+
+void Pendant::begin_power_off(const char* reason, const std::string& by, uint64_t now) {
+  if (power_ == Power::PoweringOff || power_ == Power::Off) return;
+  off_reason_ = reason;
+  if (playing_) stop_recite("power_off", now);
+  cancel_voice(now);
+  set_buzzer(false);
+  power_ = Power::PoweringOff;
+  power_off_at_ = now + kPowerOffDelayMs;
+  const bool empty = off_reason_ == "battery_empty";
+  say("power_off", empty ? "My battery is empty. I'm switching off now. Please put me on the charger."
+                         : "Switching off. Put me on the charger to turn me on again.");
+  haptic("long");
+  cbor::Writer w;
+  w.map(3);
+  w.key("reason"); w.text(reason);
+  w.key("by");
+  if (by.empty()) w.null(); else w.text(by);
+  w.key("battery_percent");
+  if (battery_ >= 0) w.f32(battery_); else w.null();
+  // Critical: the family must see "switched off", never a silent disappearance.
+  emit(Kind::PowerOff, w.out, now, true);
+  notify_status(false);
+}
+
+void Pendant::power_on(const char* reason, uint64_t now) {
+  // A real power cycle: new boot, RAM state gone. Flash survives: outbox, reminders, content, notes.
+  power_ = Power::Active;
+  boot_id_ = new_uuid();
+  core_ = Core{};
+  button_.on_boot(false);
+  utc_known_ = false;  // ship mode stops the RTC; reminders wait for the next time.sync
+  voice_ = Voice::Idle;
+  battery_warn_level_ = 0;
+  low_battery_warned_ = false;
+  last_heartbeat_ = now;
+  last_motion_ = now;
+  find_until_ = 0;
+  for (auto& r : reminders_) if (r.st == Reminder::St::Ringing) r.st = Reminder::St::Waiting;
+  log("power on (" + std::string(reason) + "), boot " + uuid_str(boot_id_));
+  say("power_on", "Hello. I'm on.");
+  haptic("double");
+  cbor::Writer w;
+  w.map(3);
+  w.key("reason"); w.text(reason);
+  w.key("previous_off_reason");
+  if (off_reason_.empty()) w.null(); else w.text(off_reason_);
+  w.key("battery_percent");
+  if (battery_ >= 0) w.f32(battery_); else w.null();
+  emit(Kind::PowerOn, w.out, now, false);
+  off_reason_.clear();
 }
 
 void Pendant::tick(uint64_t now) {
+  if (power_ == Power::Off) return;
+  if (power_ == Power::PoweringOff && now >= power_off_at_) {
+    power_ = Power::Off;
+    if (connected_) {
+      connected_ = link_ready_ = false;
+      for (auto& it : outbox_) it.sent = false;
+      downloads_.clear();
+      uploads_.clear();
+    }
+    log("off (" + off_reason_ + "): radio, sensors and LEDs off; " + std::to_string(outbox_.size()) +
+        " event(s) kept in flash. Put on the charger to wake.");
+    return;
+  }
   const Gesture g = button_.tick(now);
   if (g != Gesture::None) on_gesture(g, now);
 
@@ -248,7 +540,7 @@ void Pendant::tick(uint64_t now) {
   if (buzzer_ && now - sos_started_ > kBuzzerMs) set_buzzer(false);
 
   // Reminders (need trusted time from the phone).
-  if (utc_known_) {
+  if (utc_known_ && power_ != Power::PoweringOff) {
     const int64_t utc = utc_now(now);
     const bool busy = s.phase != Phase::Ready && s.phase != Phase::Resolved;
     bool ringing = false;
@@ -273,8 +565,27 @@ void Pendant::tick(uint64_t now) {
     }
   }
 
-  if (voice_ == Voice::Listening && now - voice_started_ > kListenTimeoutMs) voice_end(0, now);
-  if (connected_ && link_ready_ && now - last_heartbeat_ >= kHeartbeatMs) heartbeat(now);
+  // Reminder voice answer window: opens once the spoken reminder has finished (no echo capture).
+  if (reminder_window_at_ && now >= reminder_window_at_) {
+    reminder_window_at_ = 0;
+    bool still = false;
+    for (const auto& r : reminders_) if (r.st == Reminder::St::Ringing) still = true;
+    if (still && !privacy_ && linked() && voice_ == Voice::Idle) open_mic(now, 0, "reminder answer window");
+  }
+
+  if (voice_ == Voice::Listening && now - voice_started_ > kListenTimeoutMs) end_utterance("10 s limit", now);
+  if (voice_ == Voice::Recording && now - voice_started_ > kNoteMaxMs + 4000) finish_note(true, now);
+
+  // Resting: nobody has moved the pendant for 30 min (on a table, or a very still sleeper). Fall
+  // detection, the button and reminders keep working; LEDs stay dark and heartbeats slow down.
+  if (power_ == Power::Active && !charging_ && now - last_motion_ >= kRestAfterMs && voice_ == Voice::Idle &&
+      !playing_ && !sos_busy() && uploads_.empty() && downloads_.empty()) {
+    power_ = Power::Resting;
+    log("resting: no movement for 30 min (low-power mode)");
+  }
+  const uint64_t hb = power_ == Power::Resting ? kRestHeartbeatMs : kHeartbeatMs;
+  if (connected_ && link_ready_ && now - last_heartbeat_ >= hb) heartbeat(now);
+  pump_uploads();
   flush_outbox(now);
   notify_status(false);
 }
@@ -310,7 +621,11 @@ void Pendant::on_gesture(Gesture g, uint64_t now) {
     if (now < find_until_) { find_until_ = 0; set_buzzer(false); return; }
     if (sos_active) { haptic("tick"); return; }
     if (ringing) { respond_reminder(*ringing, "taken", "button", now); return; }
-    if (voice_ == Voice::Listening) { voice_end(40, now); return; }
+    if (voice_ == Voice::Recording) { finish_note(true, now); return; }
+    if (voice_ == Voice::Listening) {
+      if (audio_seen_) end_utterance("second tap", now); else voice_end(40, now);
+      return;
+    }
     if (voice_ == Voice::Speaking) {
       send_control({PlaybackInterrupt});
       voice_ = Voice::Idle;
@@ -342,7 +657,10 @@ void Pendant::on_gesture(Gesture g, uint64_t now) {
       return;
     }
     if (playing_) { stop_recite("wearer_stopped", now); return; }
-    if (!library_.empty()) play_track(library_.front(), now);
+    for (const auto& it : flash_.items()) {
+      if (it.part == Part::Library && it.complete) { play_track({it.id, it.title}, now); return; }
+    }
+    say("no_bhajan", "There are no bhajans on me yet.");
   }
 }
 
@@ -357,7 +675,9 @@ void Pendant::after_sos_start(uint32_t actions, const Uuid& inc, const char* tri
   sos_started_ = now;
   ack_by_.clear();
   if (playing_) stop_recite("sos", now);
-  if (voice_ != Voice::Idle) { voice_ = Voice::Idle; effects_.push_back({"stop_speech", "", ""}); }
+  cancel_voice(now);
+  reminder_window_at_ = 0;
+  if (power_ == Power::PoweringOff && off_reason_ != "battery_empty") { power_ = Power::Active; log("power-off cancelled: SOS"); }
   for (auto& r : reminders_) {
     if (r.st == Reminder::St::Ringing) { r.st = Reminder::St::Waiting; r.next_utc = utc_now(now) + kReminderRepeatMs; }
   }
@@ -392,7 +712,8 @@ void Pendant::on_fall(uint64_t now) {
   fall_id_ = new_uuid();
   fall_prompt_at_ = now;  // tick() speaks the prompt now and every 7 s
   if (playing_) stop_recite("fall_check", now);
-  if (voice_ != Voice::Idle) { voice_ = Voice::Idle; effects_.push_back({"stop_speech", "", ""}); }
+  cancel_voice(now);
+  reminder_window_at_ = 0;
   const FallFeatures& f = last_fall_;
   cbor::Writer w;
   w.map(5);
@@ -420,15 +741,23 @@ void Pendant::ring(Reminder& r, uint64_t now) {
     effects_.push_back({"pause", track_.id, ""});
   }
   haptic("reminder");
-  say("reminder", r.text);
-  // Open a short voice window so the wearer can answer "taken" / "later" without tapping first
-  // (a tap during a ringing reminder already means "taken"). Not when the mic switch is off.
-  if (!privacy_ && linked() && voice_ == Voice::Idle) {
-    voice_ = Voice::Listening;
-    voice_started_ = now;
-    send_control({WakeDetected});
-    log("reminder: voice answer window open (WAKE_DETECTED)");
+  // The pendant cannot synthesise speech: it plays the clip the phone pre-rendered for this reminder.
+  // Without one (clip not copied yet) it falls back to a stored generic prompt.
+  uint64_t spoken_ms;
+  const StoredItem* clip = r.clip_id.empty() ? nullptr : flash_.find(r.clip_id);
+  if (clip && clip->complete) {
+    effects_.push_back({"clip", r.clip_id, r.text});
+    spoken_ms = clip->duration_ms ? clip->duration_ms : clip_ms_for(r.text);
+  } else {
+    const std::string generic = "You have a reminder. Your phone has the details.";
+    say("reminder_generic", generic);
+    spoken_ms = clip_ms_for(generic);
+    log("reminder clip missing on flash: generic prompt played");
   }
+  // Then a short voice window so the wearer can answer "taken" / "later" without tapping first
+  // (a tap during a ringing reminder already means "taken"). It opens only after the reminder has
+  // been spoken, so the microphone does not record the pendant's own speaker.
+  reminder_window_at_ = now + spoken_ms;
   cbor::Writer w;
   w.map(3);
   w.key("reminder_id"); w.bytes(r.id.data(), 16);
@@ -439,10 +768,8 @@ void Pendant::ring(Reminder& r, uint64_t now) {
 
 void Pendant::respond_reminder(Reminder& r, const char* response, const char* via, uint64_t now) {
   const std::string resp(response);
-  if (voice_ == Voice::Listening) {  // answered: close the voice window
-    send_control({UtteranceEnd, 0, 0});
-    voice_ = Voice::Idle;
-  }
+  reminder_window_at_ = 0;
+  if (voice_ == Voice::Listening) end_utterance("reminder answered", now, true);  // close the voice window
   if (resp != "snoozed") r.st = Reminder::St::Done;
   if (resp == "taken") {
     confirm_until_ = now + 2500;
@@ -468,9 +795,15 @@ void Pendant::respond_reminder(Reminder& r, const char* response, const char* vi
 
 void Pendant::play_track(const Track& t, uint64_t now) {
   if (active(core_.state().phase) || core_.state().phase == Phase::Prealert) return;
+  const StoredItem* item = flash_.find(t.id);
+  if (!item || !item->complete || item->part != Part::Library) {
+    say("track_missing", "That bhajan is not on me yet.");
+    log("recite: " + t.id + " is not on flash");
+    return;
+  }
   if (playing_) stop_recite("replaced", now);
   playing_ = true;
-  track_ = t;
+  track_ = {item->id, item->title};
   track_started_ = now;
   effects_.push_back({"play", t.id, t.title});
   log("recite: playing " + t.title);
@@ -497,15 +830,11 @@ void Pendant::talk(uint64_t now) {
     return;
   }
   if (!linked()) {
-    say("no_phone", "Your phone is not nearby, so I can't talk right now. Hold the button for help.");
-    haptic("no");
+    start_note(now);  // no phone: record a message instead of refusing
     return;
   }
-  voice_ = Voice::Listening;
-  voice_started_ = now;
   haptic("tick");
-  send_control({WakeDetected});
-  log("press-to-talk: listening (WAKE_DETECTED)");
+  open_mic(now, 0, "press-to-talk");
 }
 
 void Pendant::set_buzzer(bool on) {
@@ -533,6 +862,7 @@ void Pendant::on_control(const uint8_t* p, size_t n, uint64_t now) {
       send_control({Hello, 2, 0x3e, 0x80, 1, 20, 0x02, 0x80});
       notify_status(true);
       heartbeat(now);
+      send_inventory();  // what is on flash, so the phone knows what to copy, play or fetch
       flush_outbox(now);
       break;
     case HelloAck: log("HELLO_ACK"); break;
@@ -576,14 +906,14 @@ void Pendant::on_command(const ble::Reassembler::Message& m, uint64_t now) {
   if (found && !b.ok) { log("command: body is not a map"); return; }
 
   const Cmd cmd = static_cast<Cmd>(code);
-  std::string by, phase, title, track_id, response;
+  std::string by, phase, title, track_id, response, content_id, ckind, codec;
   Uuid u{};
   bool have_uuid = false;
-  uint64_t num = 0, revision = 0, due = 0;
+  uint64_t num = 0, revision = 0, due = 0, tid = 0, size = 0, duration = 0;
+  std::array<uint8_t, 32> sha{};
+  bool have_sha = false;
   std::vector<Reminder> items;
   std::vector<Uuid> ids;
-  std::vector<Track> library;
-  bool lib_given = false;
 
   for (size_t i = 0; i < fields && b.ok; ++i) {
     const std::string key = b.text();
@@ -596,8 +926,18 @@ void Pendant::on_command(const ble::Reassembler::Message& m, uint64_t now) {
     else if (key == "track_id") track_id = b.text();
     else if (key == "response") response = b.text();
     else if (key == "version") schedule_version_ = b.text();
-    else if (key == "incident_id" || key == "drill_id" || key == "reminder_id") have_uuid = read_uuid(b, u);
-    else if (key == "ids") {
+    else if (key == "incident_id" || key == "drill_id" || key == "reminder_id" || key == "note_id") have_uuid = read_uuid(b, u);
+    else if (key == "transfer_id") tid = b.uint();
+    else if (key == "content_id") content_id = b.text();
+    else if (key == "kind") ckind = b.text();
+    else if (key == "codec") codec = b.text();
+    else if (key == "size") size = b.uint();
+    else if (key == "duration_ms") duration = b.uint();
+    else if (key == "sha256") {
+      auto s = b.bytes();
+      have_sha = b.ok && s.size() == 32;
+      for (size_t j = 0; have_sha && j < 32; ++j) sha[j] = s[j];
+    } else if (key == "ids") {
       const size_t c = b.array();
       for (size_t j = 0; j < c && b.ok; ++j) { Uuid x{}; if (read_uuid(b, x)) ids.push_back(x); }
     } else if (key == "items") {
@@ -611,24 +951,11 @@ void Pendant::on_command(const ble::Reassembler::Message& m, uint64_t now) {
           else if (ik == "due_at") rem.due_utc = static_cast<int64_t>(b.uint());
           else if (ik == "text") rem.text = b.text();
           else if (ik == "repeat_until_confirmed") rem.repeat = b.boolean();
+          else if (ik == "clip_id") rem.clip_id = b.text();
           else b.skip();
         }
         rem.next_utc = rem.due_utc;
         items.push_back(rem);
-      }
-    } else if (key == "library") {
-      lib_given = true;
-      const size_t c = b.array();
-      for (size_t j = 0; j < c && b.ok; ++j) {
-        Track t;
-        const size_t f = b.map();
-        for (size_t q = 0; q < f && b.ok; ++q) {
-          const std::string ik = b.text();
-          if (ik == "track_id") t.id = b.text();
-          else if (ik == "title") t.title = b.text();
-          else b.skip();
-        }
-        library.push_back(t);
       }
     } else {
       b.skip();
@@ -686,15 +1013,114 @@ void Pendant::on_command(const ble::Reassembler::Message& m, uint64_t now) {
         }
       }
       reminders_ = std::move(items);
-      log("reminder.schedule v" + schedule_version_ + ": " + std::to_string(reminders_.size()) + " upcoming");
+      log("reminder.schedule " + schedule_version_ + ": " + std::to_string(reminders_.size()) + " upcoming");
+      collect_clips();
       break;
     }
     case Cmd::RecitePlay: play_track({track_id, title.empty() ? track_id : title}, now); break;
     case Cmd::ReciteStop: stop_recite("phone_stopped", now); break;
     case Cmd::Settings:
       if (num) volume_max_ = static_cast<uint8_t>(num > 100 ? 100 : num);
-      if (lib_given) library_ = library;
-      log("settings: " + std::to_string(library_.size()) + " track(s) on flash, max volume " + std::to_string(volume_max_));
+      log("settings: max volume " + std::to_string(volume_max_));
+      break;
+    case Cmd::ContentBegin: {
+      const uint16_t t = static_cast<uint16_t>(tid);
+      const Part part = ckind == "reminder_clip" ? Part::ReminderClips : Part::Library;
+      if (content_id.empty() || !have_sha || size == 0 || (ckind != "track" && ckind != "reminder_clip")) {
+        content_result(t, content_id, "bad_request", 0);
+        break;
+      }
+      if (StoredItem* old = flash_.find(content_id)) {
+        if (old->complete && old->sha == sha) { content_result(t, content_id, "already_stored", old->size); break; }
+        const bool same = !old->complete && old->sha == sha && old->size == size;
+        if (same) {  // resume an interrupted copy where it stopped
+          for (auto& d : downloads_) if (d.id == content_id) d.tid = t;
+          bool tracked = false;
+          for (const auto& d : downloads_) if (d.id == content_id) tracked = true;
+          if (!tracked) downloads_.push_back({t, content_id});
+          content_result(t, content_id, "ready", old->received, "resume");
+          break;
+        }
+        if (old->factory) { content_result(t, content_id, "protected", 0); break; }
+        if (playing_ && track_.id == content_id) stop_recite("replaced", now);
+        flash_.remove(content_id);
+      }
+      StoredItem item;
+      item.id = content_id;
+      item.part = part;
+      item.title = title;
+      item.codec = codec;
+      item.size = static_cast<uint32_t>(size);
+      item.duration_ms = static_cast<uint32_t>(duration);
+      item.sha = sha;
+      if (!flash_.allocate(std::move(item))) {
+        content_result(t, content_id, "no_space", flash_.free_bytes(part));
+        log("content.begin " + content_id + ": not enough space in " + part_name(part));
+        break;
+      }
+      downloads_.push_back({t, content_id});
+      content_result(t, content_id, "ready", 0);
+      log("content.begin " + content_id + " (" + std::to_string(size) + " B → " + part_name(part) + ")");
+      break;
+    }
+    case Cmd::ContentCommit: {
+      const uint16_t t = static_cast<uint16_t>(tid);
+      std::string cid;
+      for (size_t j = 0; j < downloads_.size(); ++j) {
+        if (downloads_[j].tid == t) { cid = downloads_[j].id; downloads_.erase(downloads_.begin() + static_cast<long>(j)); break; }
+      }
+      StoredItem* it = cid.empty() ? nullptr : flash_.find(cid);
+      if (!it) { content_result(t, cid, "unknown_transfer", 0); break; }
+      const bool size_ok = it->received == it->size;
+      const auto got = it->running.finish();
+      if (!size_ok || got != it->sha) {
+        const uint32_t rec = it->received;
+        flash_.remove(cid);
+        content_result(t, cid, size_ok ? "hash_mismatch" : "incomplete", rec);
+        log("content.commit " + cid + ": rejected (" + (size_ok ? "SHA-256 mismatch" : "size mismatch") + ")");
+        break;
+      }
+      it->complete = true;
+      content_result(t, cid, "stored", it->size);
+      log("content stored: " + cid + " (" + std::to_string(it->size) + " B)");
+      send_inventory();
+      break;
+    }
+    case Cmd::ContentDelete: {
+      const StoredItem* it = flash_.find(content_id);
+      if (!it) { content_result(0, content_id, "not_found", 0); break; }
+      if (it->factory) { content_result(0, content_id, "protected", 0); break; }
+      if (playing_ && track_.id == content_id) stop_recite("deleted", now);
+      flash_.remove(content_id);
+      content_result(0, content_id, "deleted", 0);
+      send_inventory();
+      break;
+    }
+    case Cmd::ContentList: send_inventory(); break;
+    case Cmd::NoteFetch: {
+      const std::string nid = have_uuid ? uuid_str(u) : "";
+      const StoredItem* it = nid.empty() ? nullptr : flash_.find(nid);
+      if (!it || !it->complete || it->part != Part::Notes) { content_result(static_cast<uint16_t>(tid), nid, "not_found", 0); break; }
+      uploads_.push_back({static_cast<uint16_t>(tid), nid, 0});
+      content_result(static_cast<uint16_t>(tid), nid, "sending", it->size);
+      break;
+    }
+    case Cmd::NoteDelete: {
+      const std::string nid = have_uuid ? uuid_str(u) : "";
+      const StoredItem* it = nid.empty() ? nullptr : flash_.find(nid);
+      if (it && it->part == Part::Notes) {
+        flash_.remove(nid);
+        content_result(0, nid, "deleted", 0);
+        log("voice note " + nid.substr(0, 8) + " deleted: the backend has it");
+        send_inventory();
+      }
+      break;
+    }
+    case Cmd::PowerOffCmd:
+      // Storage/shipping mode. Signed: only the backend (caregiver app → server) can switch it off.
+      if (!verified) { log("power.off ignored (not signed)"); break; }
+      if (sos_busy()) { log("power.off refused: SOS or fall check active"); break; }
+      begin_power_off("ship_mode", by, now);
       break;
     case Cmd::FindPendant:
       find_until_ = now + 10000;
@@ -736,6 +1162,134 @@ void Pendant::flush_outbox(uint64_t now) {
   }
 }
 
+// ------------------------------------------------------------------ content (CONTENT characteristic)
+
+// Phone -> pendant data: [transfer_id u16 LE][offset u32 LE][bytes…], written without response.
+void Pendant::on_content(const uint8_t* p, size_t n, uint64_t now) {
+  (void)now;
+  if (n < 6) return;
+  const uint16_t t = static_cast<uint16_t>(p[0] | (p[1] << 8));
+  const uint32_t off = static_cast<uint32_t>(p[2]) | (static_cast<uint32_t>(p[3]) << 8) |
+                       (static_cast<uint32_t>(p[4]) << 16) | (static_cast<uint32_t>(p[5]) << 24);
+  std::string cid;
+  for (const auto& d : downloads_) if (d.tid == t) cid = d.id;
+  StoredItem* it = cid.empty() ? nullptr : flash_.find(cid);
+  if (!it) return;  // unknown or finished transfer: ignore (the phone learns from content.result)
+  if (off != it->received) {
+    // A packet was lost (or the phone resent): tell it where to continue. Sent once per gap.
+    if (off > it->received) content_result(t, cid, "bad_offset", it->received);
+    return;
+  }
+  const size_t len = n - 6;
+  if (it->received + len > it->size) {
+    content_result(t, cid, "too_long", it->received);
+    return;
+  }
+  it->running.update(p + 6, len);
+  it->received += static_cast<uint32_t>(len);
+}
+
+void Pendant::send_reply(Reply code, const std::vector<uint8_t>& body) {
+  if (!linked()) return;
+  cbor::Writer w;
+  w.map(2);
+  w.uint(1); w.uint(static_cast<uint8_t>(code));
+  w.uint(2);
+  w.out.insert(w.out.end(), body.begin(), body.end());
+  for (auto& f : ble::fragment(ble::Reply, ++msg_id_, w.out, mtu_)) packets_.push_back({EventCh, std::move(f)});
+}
+
+void Pendant::content_result(uint16_t tid, const std::string& id, const char* result, uint32_t bytes, const char* detail) {
+  cbor::Writer w;
+  w.map(detail && *detail ? 5 : 4);
+  w.key("transfer_id"); w.uint(tid);
+  w.key("content_id"); w.text(id);
+  w.key("result"); w.text(result);
+  w.key("bytes"); w.uint(bytes);
+  if (detail && *detail) { w.key("detail"); w.text(detail); }
+  send_reply(Reply::ContentResult, w.out);
+}
+
+namespace {
+const char* item_kind(Part p) {
+  return p == Part::Library ? "track" : p == Part::ReminderClips ? "reminder_clip" : p == Part::Notes ? "voice_note" : "other";
+}
+}  // namespace
+
+void Pendant::send_inventory() {
+  uint32_t ob = 0;
+  for (const auto& it : outbox_) ob += static_cast<uint32_t>(it.cbor.size());
+  flash_.set_fixed_used(Part::Outbox, ob);
+  const auto& items = flash_.items();
+  cbor::Writer w;
+  w.map(3);
+  w.key("flash_bytes"); w.uint(flash_.layout().total);
+  w.key("partitions");
+  w.array(static_cast<size_t>(Part::Count));
+  for (size_t i = 0; i < static_cast<size_t>(Part::Count); ++i) {
+    const Part p = static_cast<Part>(i);
+    w.map(3);
+    w.key("name"); w.text(part_name(p));
+    w.key("size"); w.uint(flash_.capacity(p));
+    w.key("used"); w.uint(flash_.used(p));
+  }
+  w.key("items");
+  w.array(items.size());
+  for (const auto& it : items) {
+    w.map(7);
+    w.key("content_id"); w.text(it.id);
+    w.key("kind"); w.text(item_kind(it.part));
+    w.key("title"); w.text(it.title);
+    w.key("bytes"); w.uint(it.size);
+    w.key("duration_ms"); w.uint(it.duration_ms);
+    w.key("complete"); w.boolean(it.complete);
+    w.key("factory"); w.boolean(it.factory);
+  }
+  send_reply(Reply::Inventory, w.out);
+}
+
+// Pendant -> phone voice-note upload on CONTENT notifications, paced per tick like a real radio.
+void Pendant::pump_uploads() {
+  if (!linked() || uploads_.empty()) return;
+  Upload& up = uploads_.front();
+  const StoredItem* it = flash_.find(up.id);
+  if (!it) { uploads_.erase(uploads_.begin()); return; }
+  const size_t chunk = mtu_ > 3 + 6 ? mtu_ - 3 - 6 : 1;
+  for (size_t k = 0; k < kUploadPacketsPerTick && up.offset < it->data.size(); ++k) {
+    const size_t len = std::min(chunk, it->data.size() - up.offset);
+    std::vector<uint8_t> pkt = {static_cast<uint8_t>(up.tid), static_cast<uint8_t>(up.tid >> 8),
+                                static_cast<uint8_t>(up.offset), static_cast<uint8_t>(up.offset >> 8),
+                                static_cast<uint8_t>(up.offset >> 16), static_cast<uint8_t>(up.offset >> 24)};
+    pkt.insert(pkt.end(), it->data.begin() + static_cast<long>(up.offset), it->data.begin() + static_cast<long>(up.offset + len));
+    packets_.push_back({ContentCh, std::move(pkt)});
+    up.offset += static_cast<uint32_t>(len);
+  }
+  if (up.offset >= it->data.size()) {
+    static const char* hex = "0123456789abcdef";
+    std::string sha;
+    for (uint8_t b : it->sha) { sha += hex[b >> 4]; sha += hex[b & 15]; }
+    const uint16_t t = up.tid;
+    const std::string id = up.id;
+    const uint32_t size = it->size;
+    uploads_.erase(uploads_.begin());
+    content_result(t, id, "sent", size, sha.c_str());
+  }
+}
+
+// Reminder clips no longer referenced by the 48 h schedule are deleted to free space.
+void Pendant::collect_clips() {
+  std::vector<std::string> drop;
+  for (const auto& it : flash_.items()) {
+    if (it.part != Part::ReminderClips) continue;
+    bool used = false;
+    for (const auto& r : reminders_) if (r.clip_id == it.id && r.st != Reminder::St::Done) used = true;
+    for (const auto& d : downloads_) if (d.id == it.id) used = true;
+    if (!used) drop.push_back(it.id);
+  }
+  for (const auto& id : drop) flash_.remove(id);
+  if (!drop.empty()) log("freed " + std::to_string(drop.size()) + " old reminder clip(s)");
+}
+
 void Pendant::notify_status(bool force) {
   if (!linked()) return;
   const State& s = core_.state();
@@ -743,12 +1297,13 @@ void Pendant::notify_status(bool force) {
       1,
       static_cast<uint8_t>(battery_ < 0 ? 255 : static_cast<int>(std::lround(battery_))),
       static_cast<uint8_t>((charging_ ? 1 : 0) | (privacy_ ? 2 : 0) | (low_battery_warned_ ? 4 : 0) |
-                           (utc_known_ ? 8 : 0) | (playing_ ? 16 : 0)),
+                           (utc_known_ ? 8 : 0) | (playing_ ? 16 : 0) |
+                           (!downloads_.empty() || !uploads_.empty() ? 32 : 0)),
       static_cast<uint8_t>(s.phase),
       static_cast<uint8_t>(s.mode),
       static_cast<uint8_t>(outbox_.size() > 255 ? 255 : outbox_.size()),
       static_cast<uint8_t>(voice_),
-      0};
+      static_cast<uint8_t>(power_)};
   if (!force && st == last_status_) return;
   last_status_ = st;
   packets_.push_back({StatusCh, st});
@@ -828,7 +1383,7 @@ std::vector<Effect> Pendant::take_effects() { return std::exchange(effects_, {})
 std::vector<std::string> Pendant::take_log() { return std::exchange(log_, {}); }
 
 const char* Pendant::voice_state() const {
-  return voice_ == Voice::Listening ? "listening" : voice_ == Voice::Speaking ? "speaking" : "idle";
+  return voice_ == Voice::Listening ? "listening" : voice_ == Voice::Speaking ? "speaking" : voice_ == Voice::Recording ? "recording" : "idle";
 }
 
 Face Pendant::face(uint64_t now) const {
@@ -837,6 +1392,8 @@ Face Pendant::face(uint64_t now) const {
   auto bank = [&](Rgb c) { for (int i = 1; i < 5; ++i) f.px[i] = c; };
   bool own_px0 = false;
 
+  if (power_ == Power::Off) return f;  // everything dark
+  if (power_ == Power::PoweringOff) { f.px[0] = kWhite; f.anim = Anim::Breathe; return f; }
   if (active(s.phase) && s.mode == Mode::Drill) {
     for (auto& p : f.px) p = kMagenta;
     f.anim = s.phase == Phase::HumanAck ? Anim::Solid : Anim::Pulse;
@@ -870,6 +1427,11 @@ Face Pendant::face(uint64_t now) const {
   } else if ([&] { for (const auto& r : reminders_) if (r.st == Reminder::St::Ringing) return true; return false; }()) {
     bank(kAmber);
     f.anim = Anim::Pulse;
+  } else if (voice_ == Voice::Recording) {
+    bank(kBlue);
+    f.px[0] = kRed;  // px0 red = recording a note to flash
+    own_px0 = true;
+    f.anim = Anim::Breathe;
   } else if (voice_ == Voice::Listening) {
     bank(kBlue);
     f.px[0] = kBlue;  // px0 = microphone open
@@ -885,6 +1447,7 @@ Face Pendant::face(uint64_t now) const {
   if (!own_px0) {
     if (privacy_) f.px[0] = kOrange;
     else if (low_battery_warned_) { f.px[0] = kRed; if (f.anim == Anim::Solid) f.anim = Anim::Blink; }
+    else if (power_ == Power::Resting) f.px[0] = kOff;  // resting: dark to save power
     else f.px[0] = linked() ? kDimGreen : kDimAmber;
   }
   return f;
@@ -932,6 +1495,7 @@ std::string Pendant::state_json(uint64_t now) const {
     o += ",\"next_at\":" + std::to_string(r.next_utc);
     o += ",\"attempts\":" + std::to_string(r.attempts);
     o += ",\"repeat\":"; o += r.repeat ? "true" : "false";
+    o += ",\"clip\":"; o += !r.clip_id.empty() && flash_.has_complete(r.clip_id) ? "true" : "false";
     o += ",\"state\":\""; o += r.st == Reminder::St::Waiting ? "waiting" : r.st == Reminder::St::Ringing ? "ringing" : "done"; o += "\"}";
   }
   o += "],\"outbox\":[";
@@ -942,11 +1506,47 @@ std::string Pendant::state_json(uint64_t now) const {
     o += ",\"bytes\":" + std::to_string(outbox_[i].cbor.size()) + "}";
   }
   o += "],\"library\":[";
-  for (size_t i = 0; i < library_.size(); ++i) {
-    if (i) o += ',';
-    o += "{\"track_id\":"; json_str(o, library_[i].id); o += ",\"title\":"; json_str(o, library_[i].title); o += "}";
+  bool first = true;
+  for (const auto& it : flash_.items()) {
+    if (it.part != Part::Library || !it.complete) continue;
+    if (!first) o += ',';
+    first = false;
+    o += "{\"track_id\":"; json_str(o, it.id); o += ",\"title\":"; json_str(o, it.title); o += "}";
   }
-  o += "]}";
+  o += "]";
+  const char* pw[] = {"active", "resting", "powering_off", "off"};
+  o += ",\"power\":\""; o += pw[static_cast<int>(power_)]; o += "\"";
+  o += ",\"mic\":{\"open\":"; o += (voice_ == Voice::Listening || voice_ == Voice::Recording) && now >= mic_open_at_ && !privacy_ ? "true" : "false";
+  o += ",\"frames\":" + std::to_string(utt_frames_);
+  const float lvl = vad_.level();
+  o += ",\"level_db\":" + std::to_string(lvl > 1.f ? 10.0 * std::log10(lvl / (32768.0 * 32768.0)) : -90.0) + "}";
+  // Flash: partitions and items (sizes rounded to 4 KB sectors).
+  uint32_t ob = 0;
+  for (const auto& it : outbox_) ob += static_cast<uint32_t>(it.cbor.size());
+  o += ",\"flash\":{\"total\":" + std::to_string(flash_.layout().total) + ",\"partitions\":[";
+  for (size_t i = 0; i < static_cast<size_t>(Part::Count); ++i) {
+    const Part p = static_cast<Part>(i);
+    const uint32_t used = p == Part::Outbox ? sectors(ob) : flash_.used(p);
+    if (i) o += ',';
+    o += "{\"name\":\""; o += part_name(p); o += "\",\"size\":" + std::to_string(flash_.capacity(p)) +
+         ",\"used\":" + std::to_string(used) + "}";
+  }
+  o += "],\"items\":[";
+  first = true;
+  for (const auto& it : flash_.items()) {
+    if (!first) o += ',';
+    first = false;
+    o += "{\"id\":"; json_str(o, it.id);
+    o += ",\"kind\":\""; o += item_kind(it.part); o += "\"";
+    o += ",\"title\":"; json_str(o, it.title);
+    o += ",\"bytes\":" + std::to_string(it.size) + ",\"received\":" + std::to_string(it.received);
+    o += ",\"duration_ms\":" + std::to_string(it.duration_ms);
+    o += ",\"complete\":"; o += it.complete ? "true" : "false";
+    o += ",\"factory\":"; o += it.factory ? "true" : "false";
+    o += "}";
+  }
+  o += "],\"transfers\":" + std::to_string(downloads_.size() + uploads_.size()) + "}";
+  o += "}";
   return o;
 }
 

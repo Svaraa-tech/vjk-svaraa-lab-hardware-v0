@@ -20,6 +20,7 @@ c++ -std=c++17 -Wall -Wextra -Werror \
 
 echo "== Browser pendant scenarios (WebAssembly core + virtual phone + mock backend) =="
 node "$ROOT/tests/web/run_pendant_scenarios.mjs" | tee "$EV/pendant_scenarios.txt"
+node "$ROOT/tests/web/run_ble_vectors.mjs" --check | tee "$EV/ble_vectors.txt"
 
 echo "== C++ HAL mock ports =="
 c++ -std=c++17 -Wall -Wextra -Werror \

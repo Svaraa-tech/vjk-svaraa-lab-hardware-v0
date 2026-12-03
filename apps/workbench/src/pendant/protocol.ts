@@ -1,7 +1,7 @@
 /**
  * Pendant BLE protocol v2 — phone side. Spec: contracts/pendant_ble_v2.md.
  * Extends the app's existing service (Svaraa_v0_general services/pendant/protocol.ts):
- * AUDIO_TX/AUDIO_RX/CONTROL are unchanged; EVENT, COMMAND and STATUS are new.
+ * AUDIO_TX/AUDIO_RX/CONTROL are unchanged; EVENT, COMMAND, STATUS and CONTENT are new.
  * This file is written to be copied into the React Native app.
  */
 import { CborWriter, decodeCbor, type CborValue } from './cbor';
@@ -9,7 +9,7 @@ import { CborWriter, decodeCbor, type CborValue } from './cbor';
 export const SERVICE_UUID = '96b07100-79ac-407f-88a5-23fae7871e06';
 export const CHAR_UUID = (n: number) => `96b0710${n}-79ac-407f-88a5-23fae7871e06`;
 
-export const Channel = { AUDIO_TX: 1, AUDIO_RX: 2, CONTROL: 3, EVENT: 4, COMMAND: 5, STATUS: 6 } as const;
+export const Channel = { AUDIO_TX: 1, AUDIO_RX: 2, CONTROL: 3, EVENT: 4, COMMAND: 5, STATUS: 6, CONTENT: 7 } as const;
 export type ChannelId = (typeof Channel)[keyof typeof Channel];
 export const CHANNEL_NAME: Record<number, string> = {
   1: 'AUDIO_TX',
@@ -18,6 +18,7 @@ export const CHANNEL_NAME: Record<number, string> = {
   4: 'EVENT',
   5: 'COMMAND',
   6: 'STATUS',
+  7: 'CONTENT',
 };
 
 export const Op = {
@@ -46,6 +47,9 @@ export const KIND: Record<number, string> = {
   30: 'privacy.changed',
   40: 'recite.session',
   50: 'device.fault',
+  51: 'device.power_off',
+  52: 'device.power_on',
+  60: 'voice_note.recorded',
 };
 
 export const Cmd = {
@@ -60,6 +64,13 @@ export const Cmd = {
   DRILL_START: 9,
   VOICE_SOS: 10,
   REMINDER_RESPOND: 11,
+  CONTENT_BEGIN: 12,
+  CONTENT_COMMIT: 13,
+  CONTENT_DELETE: 14,
+  NOTE_FETCH: 15,
+  NOTE_DELETE: 16,
+  POWER_OFF: 17,
+  CONTENT_LIST: 18,
 } as const;
 export const CMD_NAME: Record<number, string> = {
   1: 'time.sync',
@@ -73,12 +84,20 @@ export const CMD_NAME: Record<number, string> = {
   9: 'drill.start',
   10: 'voice.sos',
   11: 'reminder.respond',
+  12: 'content.begin',
+  13: 'content.commit',
+  14: 'content.delete',
+  15: 'note.fetch',
+  16: 'note.delete',
+  17: 'power.off',
+  18: 'content.list',
 };
 
 // ---------------------------------------------------------------- framing (EVENT / COMMAND)
 
 export const FRAME_VERSION = 2;
-export const FrameKind = { EVENT: 1, SIGNED_COMMAND: 2, COMMAND: 4 } as const;
+/** REPLY (3): pendant -> phone answer to a command, on the EVENT characteristic. Never forwarded to the backend. */
+export const FrameKind = { EVENT: 1, SIGNED_COMMAND: 2, REPLY: 3, COMMAND: 4 } as const;
 const HEADER = 10;
 
 export function crc16(b: Uint8Array): number {
@@ -222,10 +241,45 @@ export function encodeCommand(code: number, body: Record<string, unknown>, signa
   return w.done();
 }
 
+// ---------------------------------------------------------------- replies + CONTENT
+
+/** REPLY payload = CBOR {1: code, 2: body}. 1 = content.result, 2 = content.inventory. */
+export type ReplyMsg = { code: number; name: string; body: Record<string, unknown> };
+export function decodeReply(cbor: Uint8Array): ReplyMsg {
+  const m = decodeCbor(cbor);
+  if (!(m instanceof Map)) throw new Error('reply: not a map');
+  const code = Number(m.get(1));
+  const body = (plain(m.get(2) ?? new Map()) ?? {}) as Record<string, unknown>;
+  return { code, name: code === 1 ? 'content.result' : code === 2 ? 'content.inventory' : `reply.${code}`, body };
+}
+
+/** CONTENT packet: [transfer_id u16 LE][offset u32 LE][bytes]. Phone writes (downloads) and pendant notifies (uploads). */
+export const CONTENT_HEADER = 6;
+export function contentPacket(transferId: number, offset: number, data: Uint8Array): Uint8Array {
+  const p = new Uint8Array(CONTENT_HEADER + data.length);
+  p[0] = transferId & 0xff;
+  p[1] = (transferId >> 8) & 0xff;
+  p[2] = offset & 0xff;
+  p[3] = (offset >>> 8) & 0xff;
+  p[4] = (offset >>> 16) & 0xff;
+  p[5] = (offset >>> 24) & 0xff;
+  p.set(data, CONTENT_HEADER);
+  return p;
+}
+export function parseContentPacket(b: Uint8Array): { transferId: number; offset: number; data: Uint8Array } {
+  if (b.length < CONTENT_HEADER) throw new Error('content: short packet');
+  return {
+    transferId: b[0] | (b[1] << 8),
+    offset: (b[2] | (b[3] << 8) | (b[4] << 16) | (b[5] << 24)) >>> 0,
+    data: b.subarray(CONTENT_HEADER),
+  };
+}
+
 // ---------------------------------------------------------------- STATUS / CONTROL
 
 const PHASES = ['ready', 'prealert', 'pending', 'server_accepted', 'human_ack', 'resolved'];
-const VOICE = ['idle', 'listening', 'speaking'];
+const VOICE = ['idle', 'listening', 'speaking', 'recording'];
+const POWER = ['active', 'resting', 'powering_off'];
 
 export type PendantStatusV2 = {
   battery: number | null;
@@ -234,10 +288,12 @@ export type PendantStatusV2 = {
   lowBattery: boolean;
   timeKnown: boolean;
   playing: boolean;
+  transferring: boolean;
   phase: string;
   mode: 'live' | 'drill';
   outboxPending: number;
   voice: string;
+  power: string;
 };
 
 export function decodeStatus(b: Uint8Array): PendantStatusV2 {
@@ -249,10 +305,12 @@ export function decodeStatus(b: Uint8Array): PendantStatusV2 {
     lowBattery: !!(b[2] & 4),
     timeKnown: !!(b[2] & 8),
     playing: !!(b[2] & 16),
+    transferring: !!(b[2] & 32),
     phase: PHASES[b[3]] ?? `phase_${b[3]}`,
     mode: b[4] === 1 ? 'drill' : 'live',
     outboxPending: b[5],
     voice: VOICE[b[6]] ?? 'idle',
+    power: POWER[b[7]] ?? 'active',
   };
 }
 

@@ -8,6 +8,7 @@ import {
   type TimelineItem,
 } from "../../pendant/sim";
 import { TRACES } from "../../pendant/traces";
+import { FlashPanel, VoicePanel } from "./PendantPanels";
 
 const fmtTime = (ms: number) => {
   const s = Math.floor(ms / 1000);
@@ -116,7 +117,9 @@ function PendantFace({ sim, snap }: { sim: PendantSim; snap: SimSnapshot }) {
         {s.buzzer ? <span className="pd-buzz" aria-label="Alarm buzzer sounding">🔔</span> : null}
       </div>
       <p className="pd-caption" aria-live="polite">
-        {snap.caption.text ? (
+        {s.power === "off" ? (
+          <span className="muted">Switched off. Only the charger turns it on (tick “Charging”).</span>
+        ) : snap.caption.text ? (
           <>
             <span className="pd-cap-src">{snap.caption.source === "phone" ? "Reply (from phone) on pendant speaker" : "Pendant says"}</span>
             “{snap.caption.text}”
@@ -133,7 +136,8 @@ function PendantFace({ sim, snap }: { sim: PendantSim; snap: SimSnapshot }) {
       <div className="pd-chips">
         <span className={`pd-chip pd-chip-${s.phase}`}>{PHASE_LABEL[s.phase]}{s.mode === "drill" && s.phase !== "ready" ? " (drill)" : ""}</span>
         {s.countdown_ms !== undefined ? <span className="pd-chip pd-chip-prealert">SOS in {Math.ceil(s.countdown_ms / 1000)} s</span> : null}
-        <span className="pd-chip">Mic: {s.privacy ? "off" : s.voice}</span>
+        {s.power !== "active" ? <span className={`pd-chip pd-chip-power-${s.power}`}>Power: {s.power.replace("_", " ")}</span> : null}
+        <span className="pd-chip">Mic: {s.privacy ? "off (switch)" : s.mic.open ? "open" : s.voice}</span>
         <span className="pd-chip">Battery {s.battery === null ? "?" : Math.round(s.battery)}%{s.charging ? " ⚡" : ""}</span>
         <span className="pd-chip">{s.link.ready ? `BLE linked · MTU ${s.link.mtu}` : "No phone"}</span>
         <span className="pd-chip">Outbox {s.outbox.length}</span>
@@ -229,6 +233,7 @@ export function PendantLab() {
   const s = snap.state;
   const runScenario = async (sc: Scenario) => {
     const token = ++runToken.current;
+    sim.flashMb = sc.flashMb ?? 16;
     sim.reset();
     sim.autoAck = false;
     setRunning(sc.id);
@@ -263,9 +268,10 @@ export function PendantLab() {
         </p>
       </header>
       <p className="integ-callout" role="note">
-        Simulated: motion traces are synthetic, speech audio is not streamed (the chosen phrase goes to the
-        phone), signatures are a SIM marker and the backend is a mock. Nothing here proves sensor accuracy,
-        battery life or radio range.
+        Simulated: motion traces are synthetic; speech-to-text is your browser’s (standing in for the backend);
+        bhajan bytes are filler of the right size; signatures are a SIM marker and the backend is a mock. Real:
+        the firmware logic, the microphone frames it encodes, the flash bookkeeping and every BLE byte. Nothing
+        here proves sensor accuracy, battery life, audio quality or radio range.
       </p>
 
       {snap.narration ? <p className="pd-narration">▶ {snap.narration}</p> : null}
@@ -317,9 +323,10 @@ export function PendantLab() {
             </label>
           </header>
 
+          <VoicePanel sim={sim} snap={snap} />
           <div className={`pd-voice ${snap.phone.listening ? "is-listening" : ""}`}>
             <p className="pd-label">
-              {snap.phone.listening ? "🎙️ Listening — what does Amma say?" : "Voice: tap the gold dot first, then pick a phrase"}
+              {snap.phone.listening ? "🎙️ Listening — what does Amma say? (speak, or pick a phrase)" : "Or simulate speech: tap the gold dot, then pick a phrase"}
             </p>
             <div className="pd-btns">
               {PHRASES.map((p) => (
@@ -343,6 +350,9 @@ export function PendantLab() {
               </>
             ) : null}
             <button type="button" onClick={() => sim.fastForward(5 * 60_000)}>Skip 5 min</button>
+            <button type="button" onClick={() => sim.switchOff()} disabled={s.power !== "active" && s.power !== "resting"} title="Storage/shipping mode. Signed by the backend; refused during an SOS.">
+              Switch pendant off
+            </button>
           </div>
 
           <ol className="pd-cards">
@@ -350,6 +360,9 @@ export function PendantLab() {
               <li key={c.id} className={`pd-card pd-card-${c.tone}`}>
                 <strong>{c.title}</strong>
                 {c.body ? <span>{c.body}</span> : null}
+                {c.audioId !== undefined ? (
+                  <button type="button" className="pd-link" onClick={() => sim.playAudio(c.audioId!)}>▶ Play the recording</button>
+                ) : null}
                 <span className="mono muted small">{fmtTime(c.t)}</span>
               </li>
             ))}
@@ -361,7 +374,12 @@ export function PendantLab() {
               <p className="pd-label">Repository (notes waiting for review)</p>
               <ul className="pd-notes">
                 {snap.notes.map((n) => (
-                  <li key={n.id}>{n.text} <span className="muted small">· {n.status.replace("_", " ")}</span></li>
+                  <li key={n.id}>
+                    {n.text} <span className="muted small">· {n.status.replace("_", " ")}</span>
+                    {n.audioId !== undefined ? (
+                      <button type="button" className="pd-link" onClick={() => sim.playAudio(n.audioId!)}>▶ play</button>
+                    ) : null}
+                  </li>
                 ))}
               </ul>
             </div>
@@ -373,7 +391,7 @@ export function PendantLab() {
               <ul className="pd-notes">
                 {s.reminders.map((r) => (
                   <li key={`${r.reminder_id}-${r.due_at}`}>
-                    {r.text} <span className="muted small">· {new Date(r.next_at).toLocaleTimeString("en-IN")} · {r.state}{r.attempts ? ` · try ${r.attempts}` : ""}</span>
+                    {r.text} <span className="muted small">· {new Date(r.next_at).toLocaleTimeString("en-IN")} · {r.state}{r.attempts ? ` · try ${r.attempts}` : ""}{r.clip ? " · voice clip on flash" : " · no clip yet (generic prompt)"}</span>
                   </li>
                 ))}
               </ul>
@@ -391,6 +409,8 @@ export function PendantLab() {
               <select
                 aria-label="Simulation speed"
                 value={snap.speed}
+                disabled={snap.phone.micLive}
+                title={snap.phone.micLive ? "Real time while the microphone is on" : undefined}
                 onChange={(e) => { sim.speed = Number(e.target.value); }}
               >
                 {[1, 2, 5].map((x) => <option key={x} value={x}>{x}× speed</option>)}
@@ -416,6 +436,8 @@ export function PendantLab() {
             </div>
           ))}
         </section>
+
+        <FlashPanel sim={sim} snap={snap} />
 
         <Timeline items={snap.timeline} />
       </div>
