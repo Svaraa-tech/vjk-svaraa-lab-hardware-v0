@@ -1,0 +1,121 @@
+/**
+ * Real-phone mode without a phone: a fake bridge socket plays the phone app (as the BLE bridge would relay it)
+ * and checks the bytes that cross the air in both directions. Run: node tests/web/run_pendant_bridge.mjs
+ */
+import type { SocketLike } from '../../apps/workbench/src/pendant/bridge';
+import { Channel, Cmd, FrameKind, Op, Reassembler, encodeCommand, eventToJson, fragment, uuidToBytes } from '../../apps/workbench/src/pendant/protocol';
+import { PendantSim } from '../../apps/workbench/src/pendant/sim';
+
+type Msg = { type: string; ch?: number; data?: string; on?: boolean };
+const b64 = (b: Uint8Array) => btoa(String.fromCharCode(...b));
+const unb64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+
+class FakeBridge implements SocketLike {
+  onopen: ((ev: unknown) => void) | null = null;
+  onclose: ((ev: unknown) => void) | null = null;
+  onerror: ((ev: unknown) => void) | null = null;
+  onmessage: ((ev: { data: unknown }) => void) | null = null;
+  sent: Msg[] = [];
+  closed = false;
+  send(data: string) {
+    this.sent.push(JSON.parse(data));
+  }
+  close() {
+    this.closed = true;
+  }
+  /** The bridge accepted the tab. */
+  open() {
+    this.onopen?.({});
+    this.deliver({ type: 'bridge', protocol: 1, name: 'Svaraa-SIM', platform: 'test', pair: false });
+    this.deliver({ type: 'radio', on: true });
+  }
+  deliver(msg: unknown) {
+    this.onmessage?.({ data: JSON.stringify(msg) });
+  }
+  /** The phone app wrote a characteristic. */
+  phoneWrites(ch: number, bytes: Uint8Array) {
+    this.deliver({ type: 'write', ch, data: b64(bytes) });
+  }
+  notifies(ch: number) {
+    return this.sent.filter((m) => m.type === 'notify' && m.ch === ch).map((m) => unb64(m.data!));
+  }
+}
+
+type Check = { name: string; ok: boolean; detail?: string };
+
+export async function bridgeChecks(): Promise<Check[]> {
+  const checks: Check[] = [];
+  const check = (name: string, ok: boolean, detail?: string) => checks.push({ name, ok, detail });
+  const sim = await PendantSim.create();
+  sim.audio.setMuted(true);
+  const run = (ms: number) => { for (let t = 0; t < ms; t += 1000) sim.advance(Math.min(1000, ms - t)); }; // advance() caps one call at 5 s
+  let sock: FakeBridge | null = null;
+  sim.useRealPhone('ws://test', () => (sock = new FakeBridge()));
+  const bridge = sock as unknown as FakeBridge;
+  bridge.open();
+  check('virtual phone is off in real-phone mode', sim.snapshot().phone.mode === 'ble' && !sim.snapshot().phone.inRange);
+
+  // Phone connects: LINK_READY -> pendant notifies HELLO (adpcm) on CONTROL.
+  bridge.phoneWrites(Channel.CONTROL, Uint8Array.of(Op.LINK_READY, 0, 185));
+  run(200);
+  const hello = bridge.notifies(Channel.CONTROL).find((b) => b[0] === Op.HELLO);
+  check('HELLO notified after LINK_READY', !!hello && hello[1] === 2, hello ? Array.from(hello).join(',') : 'none');
+  check('snapshot shows the phone linked at MTU 185', sim.snapshot().phone.real.linked && sim.snapshot().phone.real.mtu === 185);
+
+  bridge.phoneWrites(Channel.CONTROL, Uint8Array.of(Op.HELLO_ACK));
+  let msgId = 0;
+  const command = (code: number, body: Record<string, unknown>) => {
+    for (const f of fragment(FrameKind.COMMAND, ++msgId, encodeCommand(code, body), 185)) bridge.phoneWrites(Channel.COMMAND, f);
+  };
+  command(Cmd.TIME_SYNC, { utc_ms: Date.UTC(2026, 11, 4, 9, 0, 0) });
+  run(500);
+  check('STATUS notified to the phone', bridge.notifies(Channel.STATUS).length > 0);
+
+  // Wearer holds the gold button 4 s -> sos.created goes out as EVENT indications.
+  sim.button(true);
+  run(4300);
+  sim.button(false);
+  run(500);
+  const events = () => {
+    const asm = new Reassembler();
+    const out: ReturnType<typeof eventToJson>[] = [];
+    for (const f of bridge.notifies(Channel.EVENT)) {
+      const m = asm.accept(f);
+      if (m && m.kind === FrameKind.EVENT) out.push(eventToJson(m.payload));
+    }
+    return out;
+  };
+  const sos = events().find((e) => e.kind === 'sos.created');
+  check('sos.created reached the phone over EVENT', !!sos && sos.payload.trigger === 'manual_button', JSON.stringify(sos?.payload));
+
+  // Without a receipt the pendant resends; after event.receipt it stops.
+  run(21_000);
+  const before = events().filter((e) => e.kind === 'sos.created').length;
+  check('unconfirmed sos.created is resent after 20 s', before >= 2, `${before} copies`);
+  command(Cmd.EVENT_RECEIPT, { ids: [uuidToBytes(sos!.event_id)], level: 'server' });
+  run(25_000);
+  const after = events().filter((e) => e.kind === 'sos.created').length;
+  check('event.receipt stops the resends', after === before, `${before} → ${after}`);
+
+  // Battery empty -> the pendant switches off -> the bridge is told to stop advertising (phone sees a disconnect).
+  sim.setBattery(2);
+  run(6000);
+  check('switch-off stops the radio', bridge.sent.some((m) => m.type === 'radio' && m.on === false) && !sim.snapshot().phone.real.linked);
+  check('device.power_off went out before the radio stopped', events().some((e) => e.kind === 'device.power_off'));
+
+  sim.useVirtualPhone();
+  check('back to the virtual phone closes the bridge socket', bridge.closed && sim.snapshot().phone.mode === 'virtual');
+  sim.stop();
+  return checks;
+}
+
+export async function main() {
+  const checks = await bridgeChecks();
+  let failed = 0;
+  for (const c of checks) {
+    if (!c.ok) failed++;
+    console.log(`${c.ok ? 'PASS' : 'FAIL'}  bridge  ${c.name}${!c.ok && c.detail ? ` — ${c.detail}` : ''}`);
+  }
+  console.log(failed ? `${failed} bridge check(s) failed` : 'All real-phone (bridge) checks passed (fake phone, no radio).');
+  process.exit(failed ? 1 : 0);
+}

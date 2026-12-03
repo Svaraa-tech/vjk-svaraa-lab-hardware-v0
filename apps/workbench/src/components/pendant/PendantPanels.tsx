@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { DEFAULT_BRIDGE_URL } from "../../pendant/bridge";
 import { MicInput } from "../../pendant/mic";
 import { CATALOG, trackBytes, type PendantSim, type SimSnapshot } from "../../pendant/sim";
 import { SpeechToText } from "../../pendant/speech";
@@ -15,6 +16,64 @@ const PART_LABEL: Record<string, string> = {
   logs: "Logs",
   library: "Bhajans",
 };
+
+// ------------------------------------------------------------------ which phone: virtual or the real app over Bluetooth
+
+export function PhoneLinkPanel({ sim, snap }: { sim: PendantSim; snap: SimSnapshot }) {
+  const [url, setUrl] = useState(DEFAULT_BRIDGE_URL);
+  const ph = snap.phone;
+  const b = ph.bridge;
+  const real = ph.mode === "ble";
+  const bridgeLine = !b
+    ? ""
+    : b.state === "connecting"
+      ? `Connecting to the bridge at ${b.url}…`
+      : b.state === "open"
+        ? `Bridge connected${b.info ? ` (${b.info.platform})` : ""} · ${b.radioOn ? `advertising as “${b.info?.name ?? "?"}”` : "not advertising"}${b.info?.pair ? " · pairing required" : ""}`
+        : `Bridge not connected. ${b.error}`;
+
+  return (
+    <div className={`pd-link-panel ${real ? "is-real" : ""}`}>
+      <div className="pd-seg" role="group" aria-label="Which phone talks to the pendant">
+        <button type="button" aria-pressed={!real} onClick={() => sim.useVirtualPhone()}>
+          Virtual phone (in this page)
+        </button>
+        <button type="button" aria-pressed={real} onClick={() => sim.useRealPhone(url.trim() || DEFAULT_BRIDGE_URL)}>
+          Real phone over Bluetooth
+        </button>
+      </div>
+      {real ? (
+        <>
+          <p className={`small ${b?.state === "open" ? "" : "status-bad"}`}>{bridgeLine}</p>
+          <p className="small">
+            {ph.real.linked
+              ? `📱 Phone app linked (MTU ${ph.real.mtu}) · ${ph.real.fromPhone} writes in · ${ph.real.toPhone} packets out${ph.real.lastFromPhone ? ` · last: ${ph.real.lastFromPhone}` : ""}`
+              : "Waiting for the phone app to connect (it sends LINK_READY after subscribing)."}
+          </p>
+          <div className="pd-row">
+            {b?.state !== "open" ? (
+              <button type="button" onClick={() => { sim.useVirtualPhone(); sim.useRealPhone(url.trim() || DEFAULT_BRIDGE_URL); }}>
+                Retry bridge
+              </button>
+            ) : null}
+            <button type="button" disabled={!ph.real.linked} onClick={() => sim.realPhoneGone("marked by hand")} title="The bridge can't always see the phone leave; use this if the app was closed or disconnected.">
+              Phone disconnected
+            </button>
+          </div>
+          <p className="muted small">
+            Runs in real time. The app sees this page’s pendant: press the gold dot, speak with the mic, play motion —
+            every byte goes over the air. Start the bridge first: <code className="mono">python services/ble_bridge/bridge.py</code>
+          </p>
+        </>
+      ) : (
+        <label className="pd-row small">
+          Bridge
+          <input className="mono" value={url} onChange={(e) => setUrl(e.target.value)} aria-label="BLE bridge address" size={22} />
+        </label>
+      )}
+    </div>
+  );
+}
 
 // ------------------------------------------------------------------ microphone + wake word
 

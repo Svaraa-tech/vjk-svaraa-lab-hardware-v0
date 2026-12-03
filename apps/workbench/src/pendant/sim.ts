@@ -5,12 +5,15 @@
  * - Pendant behaviour, LEDs, events, microphone frames, flash bookkeeping and BLE bytes come from the C++
  *   core (firmware/pendant).
  * - The virtual phone speaks protocol v2 byte for byte, but stands in for the React Native app.
+ * - "Real phone" mode replaces the virtual phone with the actual app over Bluetooth: the BLE bridge
+ *   (services/ble_bridge/bridge.py) advertises the pendant and relays every byte to and from this core.
  * - The mock backend stands in for the Svaraa API; signatures are a SIM marker, not Ed25519.
  * - Speech-to-text is the browser's (or a scripted transcript in tests), standing in for the backend's.
  * - Bhajan / clip bytes are generated filler with real sizes and real SHA-256 checks, not real audio.
  */
 import { decodeAdpcmFrame, decodeAdpcmStream } from './adpcm';
 import { PendantAudio } from './audio';
+import { BleBridgeClient, DEFAULT_BRIDGE_URL, type BridgeInfo, type SocketLike } from './bridge';
 import { PendantCore, type Effect, type PendantState } from './core';
 import {
   CHANNEL_NAME,
@@ -128,6 +131,8 @@ type Download = {
   then?: () => void;
 };
 type Upload = { tid: number; noteId: string; size: number; buf: Uint8Array; got: number };
+export type PhoneMode = 'virtual' | 'ble';
+export type RealPhone = { linked: boolean; mtu: number; fromPhone: number; toPhone: number; lastFromPhone: string };
 export type Utterance = { frames: number; bytes: number; pcm: Int16Array; transcript: string; ms: number };
 export type InventoryItem = { content_id: string; kind: string; title: string; bytes: number; complete: boolean; factory: boolean };
 
@@ -152,6 +157,10 @@ export type SimSnapshot = {
     heard: string;
     downloads: Array<{ contentId: string; title: string; kind: string; offset: number; size: number }>;
     inventory: InventoryItem[];
+    /** virtual = the in-browser phone; ble = the real app over Bluetooth via the bridge. */
+    mode: PhoneMode;
+    bridge: { url: string; state: string; info: BridgeInfo | null; radioOn: boolean; error: string } | null;
+    real: RealPhone;
   };
   lastUtterance: Utterance | null;
   motion: { id: string; label: string } | null;
@@ -244,6 +253,12 @@ export class PendantSim {
   private tid = 0;
   private mtu = 185;
   private askedRiddle = false;
+  private phoneMode: PhoneMode = 'virtual';
+  private bridge: BleBridgeClient | null = null;
+  private real: RealPhone = { linked: false, mtu: 0, fromPhone: 0, toPhone: 0, lastFromPhone: '' };
+  private phoneCmds = new Reassembler();
+  private rxPcm: Int16Array[] = [];
+  private rxTimer = 0;
   private downloads: Download[] = [];
   private uploads = new Map<number, Upload>();
   private inventory: InventoryItem[] = [];
@@ -324,7 +339,15 @@ export class PendantSim {
     };
     this.drain();
     this.note(`Pendant booted (firmware core running as WebAssembly, ${this.flashMb} MB external flash). Phone not connected yet.`);
-    this.setInRange(true);
+    if (this.phoneMode === 'virtual') {
+      this.setInRange(true);
+    } else {
+      this.real.linked = false;
+      this.phoneCmds = new Reassembler();
+      this.rxPcm = [];
+      if (this.bridge && !this.bridge.radioOn) this.bridge.radio(true);
+      this.note('🔵 Pendant restarted: connect again from the phone app (the bridge keeps advertising).');
+    }
     this.touch();
   }
 
@@ -527,6 +550,19 @@ export class PendantSim {
     if (p === this.prevPower) return;
     const was = this.prevPower;
     this.prevPower = p;
+    if (this.phoneMode === 'ble') {
+      if (p === 'off') {
+        this.real.linked = false;
+        this.audio.setBuzzer(false);
+        this.audio.stop();
+        this.bridge?.radio(false);
+        this.log({ who: 'phone', title: '📵 Pendant switched off: the bridge stops advertising, so the phone sees a disconnect' });
+      } else if (was === 'off') {
+        this.bridge?.radio(true);
+        this.log({ who: 'phone', title: '🔵 Pendant is on again: advertising; reconnect from the phone app' });
+      }
+      return;
+    }
     if (p === 'off') {
       this.listening = false;
       this.status = null;
@@ -576,6 +612,177 @@ export class PendantSim {
     return Math.round(this.utcBase + this.now);
   }
 
+  // ================================================================ phone: the real app over Bluetooth (bridge)
+
+  get mode(): PhoneMode {
+    return this.phoneMode;
+  }
+
+  /**
+   * Swap the virtual phone for the real app: the BLE bridge advertises this pendant on the computer's Bluetooth
+   * and relays bytes. Runs in real time (the phone's clock and timeouts can't be sped up).
+   */
+  useRealPhone(url = DEFAULT_BRIDGE_URL, makeSocket?: (url: string) => SocketLike) {
+    if (this.phoneMode === 'ble') return;
+    this.setInRange(false);
+    this.phoneMode = 'ble';
+    this.speed = 1;
+    this.real = { linked: false, mtu: 0, fromPhone: 0, toPhone: 0, lastFromPhone: '' };
+    this.phoneCmds = new Reassembler();
+    this.events = new Reassembler();
+    const bridge = new BleBridgeClient(url, makeSocket);
+    this.bridge = bridge;
+    bridge.onWrite = (ch, data) => this.fromRealPhone(ch, data);
+    bridge.onChange = () => {
+      if (this.bridge !== bridge) return;
+      // A pendant that is switched off must not advertise, even if the bridge was (re)started meanwhile.
+      if (bridge.state === 'open' && bridge.radioOn && this.stateNow().power === 'off') bridge.radio(false);
+      if (bridge.state === 'closed' && this.real.linked) this.realPhoneGone('bridge closed');
+      this.touch();
+    };
+    bridge.connect();
+    this.note(`🔵 Real phone mode: connecting to the BLE bridge at ${url}. The virtual phone is off.`);
+    this.touch();
+  }
+
+  /** Back to the in-browser phone. */
+  useVirtualPhone() {
+    if (this.phoneMode === 'virtual') return;
+    if (this.real.linked) this.realPhoneGone('switched to the virtual phone');
+    const bridge = this.bridge;
+    this.bridge = null;
+    bridge?.close();
+    this.phoneMode = 'virtual';
+    this.events = new Reassembler();
+    this.note('Virtual phone is back.');
+    this.setInRange(true);
+    this.touch();
+  }
+
+  /** The phone dropped (bless can't always report it, so the UI has a button for it too). */
+  realPhoneGone(why = 'phone disconnected') {
+    if (!this.real.linked) return;
+    this.real.linked = false;
+    this.core.link(false, this.now);
+    this.flushRxAudio();
+    this.log({ who: 'phone', title: `📵 Real phone link down (${why}): the pendant queues its events` });
+    this.drain();
+    this.touch();
+  }
+
+  /** A write from the real phone app, relayed by the bridge. */
+  private fromRealPhone(ch: number, data: Uint8Array) {
+    if (this.phoneMode !== 'ble') return;
+    this.real.fromPhone++;
+    if (ch === Channel.CONTROL && data[0] === Op.LINK_READY && data.length === 3) {
+      if (this.stateNow().power === 'off') {
+        this.log({ who: 'phone', title: 'LINK_READY ignored: the pendant is switched off' });
+        return;
+      }
+      if (this.real.linked) this.core.link(false, this.now); // the phone reconnected without us seeing it leave
+      this.core.link(true, this.now);
+      this.real.linked = true;
+      this.real.mtu = (data[1] << 8) | data[2];
+      this.phoneCmds = new Reassembler();
+      this.events = new Reassembler();
+      this.log({ who: 'phone', title: `📱 Real phone connected over Bluetooth (MTU ${this.real.mtu})` });
+    }
+    if (!this.real.linked) {
+      this.log({ who: 'phone', title: `${CHANNEL_NAME[ch] ?? ch} write before LINK_READY ignored`, bytes: data.length });
+      return;
+    }
+    const title = this.describeFromPhone(ch, data);
+    if (title) {
+      this.real.lastFromPhone = title;
+      this.log({ who: 'phone', dir: 'down', channel: CHANNEL_NAME[ch], title, bytes: data.length, detail: 'from the real phone app' });
+    }
+    if (ch === Channel.AUDIO_RX && data.length > 2) this.queueRxAudio(data);
+    if (ch === Channel.CONTROL && data[0] === Op.PLAYBACK_END) this.flushRxAudio();
+    this.core.write(ch, data, this.now);
+    this.drain();
+    this.touch();
+  }
+
+  private describeFromPhone(ch: number, data: Uint8Array): string {
+    if (ch === Channel.CONTROL) return describeControl(data);
+    if (ch === Channel.AUDIO_RX) return this.rxPcm.length ? '' : 'reply audio (AUDIO_RX) started';
+    if (ch === Channel.CONTENT) {
+      try {
+        const { transferId, offset } = parseContentPacket(data);
+        return offset === 0 ? `content transfer ${transferId} started` : '';
+      } catch (err) {
+        return `bad CONTENT packet: ${String(err)}`;
+      }
+    }
+    if (ch === Channel.COMMAND) {
+      try {
+        const m = this.phoneCmds.accept(data);
+        if (!m) return '';
+        const { code } = decodeReply(m.payload); // same {1: code, 2: body} envelope as a reply
+        return `${CMD_NAME[code] ?? `command ${code}`}${m.kind === FrameKind.SIGNED_COMMAND ? ' (signed)' : ''}`;
+      } catch (err) {
+        this.phoneCmds = new Reassembler();
+        return `COMMAND fragment rejected: ${String(err)}`;
+      }
+    }
+    return `${CHANNEL_NAME[ch] ?? ch} write`;
+  }
+
+  /** A packet from the firmware core goes to the real phone through the bridge; the timeline shows it decoded. */
+  private toRealPhone(ch: number, data: Uint8Array) {
+    if (!this.real.linked || !this.bridge) return;
+    this.bridge.notify(ch, data);
+    this.real.toPhone++;
+    const sent = 'sent to the real phone app';
+    if (ch === Channel.CONTROL) {
+      this.log({ who: 'pendant', dir: 'up', channel: 'CONTROL', title: describeControl(data), bytes: data.length, detail: sent });
+      if (data[0] === Op.WAKE_DETECTED) this.listening = true;
+      if (data[0] === Op.UTTERANCE_END) this.listening = false;
+    } else if (ch === Channel.STATUS) {
+      try {
+        this.status = decodeStatus(data);
+        this.log({ who: 'pendant', dir: 'up', channel: 'STATUS', title: `status: ${this.status.phase}, battery ${this.status.battery ?? '?'}%, ${this.status.power}`, bytes: data.length, json: this.status, detail: sent });
+      } catch {
+        /* the core produced it; a decode failure here only affects the display */
+      }
+    } else if (ch === Channel.EVENT) {
+      try {
+        const msg = this.events.accept(data);
+        if (!msg) return;
+        if (msg.kind === FrameKind.REPLY) {
+          const r = decodeReply(msg.payload);
+          this.log({ who: 'pendant', dir: 'up', channel: 'EVENT', title: `${r.name} ${String(r.body.result ?? '')}`.trim(), bytes: msg.payload.length, json: r.body, detail: sent });
+        } else {
+          const ev = eventToJson(msg.payload);
+          this.log({ who: 'pendant', dir: 'up', channel: 'EVENT', title: ev.kind, bytes: msg.payload.length, json: ev, detail: `${sent}; resent every 20 s until the app sends event.receipt` });
+        }
+      } catch {
+        this.events = new Reassembler();
+      }
+    }
+    // AUDIO_TX and CONTENT go out without a timeline line each: one per packet would flood it.
+  }
+
+  /** Reply audio from the backend (relayed by the phone): ADPCM frames, played on this computer's speaker. */
+  private queueRxAudio(data: Uint8Array) {
+    this.rxPcm.push(decodeAdpcmFrame(data.subarray(2)));
+    window.clearTimeout(this.rxTimer);
+    this.rxTimer = window.setTimeout(() => this.flushRxAudio(), 400);
+  }
+
+  private flushRxAudio() {
+    window.clearTimeout(this.rxTimer);
+    if (!this.rxPcm.length) return;
+    const pcm = new Int16Array(this.rxPcm.reduce((n, p) => n + p.length, 0));
+    let o = 0;
+    for (const p of this.rxPcm) {
+      pcm.set(p, o);
+      o += p.length;
+    }
+    this.rxPcm = [];
+    this.audio.playPcm(pcm);
+  }
+
   // ================================================================ pendant outputs
 
   private drain() {
@@ -622,6 +829,10 @@ export class PendantSim {
   }
 
   private onPacket(ch: number, data: Uint8Array) {
+    if (this.phoneMode === 'ble') {
+      this.toRealPhone(ch, data);
+      return;
+    }
     if (!this.inRange) return;
     if (ch === Channel.AUDIO_TX) {
       // [seq u16 BE][ADPCM frame]: decoded on the phone, then (in the real app) sent to the voice socket.
@@ -1280,6 +1491,11 @@ export class PendantSim {
         heard: this.heard,
         downloads: this.downloads.map((d) => ({ contentId: d.contentId, title: d.title, kind: d.kind, offset: d.offset, size: d.data.length })),
         inventory: this.inventory.slice(),
+        mode: this.phoneMode,
+        bridge: this.bridge
+          ? { url: this.bridge.url, state: this.bridge.state, info: this.bridge.info, radioOn: this.bridge.radioOn, error: this.bridge.error }
+          : null,
+        real: { ...this.real },
       },
       lastUtterance: this.lastUtterance,
       motion: this.motion ? { id: this.motion.trace.id, label: this.motion.trace.label } : null,

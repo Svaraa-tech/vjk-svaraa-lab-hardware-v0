@@ -8,7 +8,7 @@ import {
   type TimelineItem,
 } from "../../pendant/sim";
 import { TRACES } from "../../pendant/traces";
-import { FlashPanel, VoicePanel } from "./PendantPanels";
+import { FlashPanel, PhoneLinkPanel, VoicePanel } from "./PendantPanels";
 
 const fmtTime = (ms: number) => {
   const s = Math.floor(ms / 1000);
@@ -254,6 +254,7 @@ export function PendantLab() {
   };
 
   const openIncident = sim.openIncident();
+  const realPhone = snap.phone.mode === "ble";
   const pillars = Array.from(new Set(SCENARIOS.map((x) => x.pillar)));
 
   return (
@@ -316,14 +317,24 @@ export function PendantLab() {
 
         <section className="pd-panel pd-phone">
           <header className="pd-panel-head">
-            <h3>Phone + family app (virtual)</h3>
-            <label className="pd-switch">
-              <input type="checkbox" checked={snap.phone.inRange} onChange={(e) => sim.setInRange(e.target.checked)} />
-              Phone in range
-            </label>
+            <h3>{realPhone ? "Phone: your real app over Bluetooth" : "Phone + family app (virtual)"}</h3>
+            {realPhone ? null : (
+              <label className="pd-switch">
+                <input type="checkbox" checked={snap.phone.inRange} onChange={(e) => sim.setInRange(e.target.checked)} />
+                Phone in range
+              </label>
+            )}
           </header>
 
+          <PhoneLinkPanel sim={sim} snap={snap} />
           <VoicePanel sim={sim} snap={snap} />
+          {realPhone ? (
+            <p className="muted small">
+              The real app now handles speech, reminders, SOS acknowledgements and content. The phrase buttons,
+              family actions and mock backend come back when you switch to the virtual phone.
+            </p>
+          ) : (
+          <>
           <div className={`pd-voice ${snap.phone.listening ? "is-listening" : ""}`}>
             <p className="pd-label">
               {snap.phone.listening ? "🎙️ Listening — what does Amma say? (speak, or pick a phrase)" : "Or simulate speech: tap the gold dot, then pick a phrase"}
@@ -354,6 +365,8 @@ export function PendantLab() {
               Switch pendant off
             </button>
           </div>
+          </>
+          )}
 
           <ol className="pd-cards">
             {snap.family.slice(0, 12).map((c) => (
@@ -409,8 +422,8 @@ export function PendantLab() {
               <select
                 aria-label="Simulation speed"
                 value={snap.speed}
-                disabled={snap.phone.micLive}
-                title={snap.phone.micLive ? "Real time while the microphone is on" : undefined}
+                disabled={snap.phone.micLive || realPhone}
+                title={snap.phone.micLive || realPhone ? "Real time while the microphone or a real phone is connected" : undefined}
                 onChange={(e) => { sim.speed = Number(e.target.value); }}
               >
                 {[1, 2, 5].map((x) => <option key={x} value={x}>{x}× speed</option>)}
@@ -426,7 +439,8 @@ export function PendantLab() {
                   key={sc.id}
                   type="button"
                   className={`pd-scen-btn ${running === sc.id ? "is-running" : ""}`}
-                  disabled={!!running && running !== sc.id}
+                  disabled={realPhone || (!!running && running !== sc.id)}
+                  title={realPhone ? "Scenarios drive the virtual phone; switch back to it to run them" : undefined}
                   onClick={() => void runScenario(sc)}
                 >
                   <strong>{sc.title}</strong>

@@ -1,0 +1,129 @@
+/**
+ * WebSocket client for the BLE bridge (services/ble_bridge/bridge.py). The bridge is the radio: it advertises the
+ * pendant's GATT service on this computer's Bluetooth and relays bytes unchanged. Message format is documented
+ * at the top of bridge.py (protocol 1).
+ */
+export const BRIDGE_PROTOCOL = 1;
+export const DEFAULT_BRIDGE_URL = 'ws://127.0.0.1:8765';
+
+export type BridgeState = 'connecting' | 'open' | 'closed';
+export type BridgeInfo = { name: string; platform: string; pair: boolean; protocol: number };
+
+/** The subset of the browser WebSocket the client needs (tests pass a fake). */
+export type SocketLike = {
+  send(data: string): void;
+  close(): void;
+  onopen: ((ev: unknown) => void) | null;
+  onclose: ((ev: unknown) => void) | null;
+  onerror: ((ev: unknown) => void) | null;
+  onmessage: ((ev: { data: unknown }) => void) | null;
+};
+
+const toB64 = (b: Uint8Array) => {
+  let s = '';
+  for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
+  return btoa(s);
+};
+const fromB64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+
+export class BleBridgeClient {
+  state: BridgeState = 'connecting';
+  info: BridgeInfo | null = null;
+  radioOn = false;
+  error = '';
+  /** The phone wrote a characteristic (1..7). */
+  onWrite?: (ch: number, data: Uint8Array) => void;
+  onChange?: () => void;
+  private ws: SocketLike | null = null;
+  private closedByUs = false;
+
+  constructor(
+    readonly url = DEFAULT_BRIDGE_URL,
+    private makeSocket: (url: string) => SocketLike = (u) => new WebSocket(u) as unknown as SocketLike,
+  ) {}
+
+  connect() {
+    this.closedByUs = false;
+    this.state = 'connecting';
+    this.error = '';
+    let ws: SocketLike;
+    try {
+      ws = this.makeSocket(this.url);
+    } catch (e) {
+      this.fail(e instanceof Error ? e.message : String(e));
+      return;
+    }
+    this.ws = ws;
+    ws.onopen = () => {
+      this.state = 'open';
+      this.onChange?.();
+    };
+    ws.onerror = () => {
+      this.error = `No bridge at ${this.url}. Start it: python services/ble_bridge/bridge.py`;
+    };
+    ws.onclose = () => {
+      if (this.ws !== ws) return;
+      this.ws = null;
+      this.state = 'closed';
+      this.radioOn = false;
+      if (!this.closedByUs && !this.error) this.error = 'The bridge closed the connection.';
+      this.onChange?.();
+    };
+    ws.onmessage = (ev) => {
+      if (typeof ev.data !== 'string') return;
+      this.onMessage(ev.data);
+    };
+    this.onChange?.();
+  }
+
+  /** Pendant → phone: a notification (EVENT: indication) on characteristic `ch`. */
+  notify(ch: number, data: Uint8Array) {
+    this.sendJson({ type: 'notify', ch, data: toB64(data) });
+  }
+
+  /** Pendant switched off / back on: the bridge stops / restarts advertising (the phone sees a disconnect). */
+  radio(on: boolean) {
+    this.sendJson({ type: 'radio', on });
+  }
+
+  close() {
+    this.closedByUs = true;
+    const ws = this.ws;
+    this.ws = null;
+    this.state = 'closed';
+    this.radioOn = false;
+    ws?.close();
+    this.onChange?.();
+  }
+
+  private sendJson(msg: unknown) {
+    if (this.state !== 'open' || !this.ws) return;
+    this.ws.send(JSON.stringify(msg));
+  }
+
+  private onMessage(text: string) {
+    let msg: { type?: string; ch?: number; data?: string; on?: boolean; error?: string } & Partial<BridgeInfo>;
+    try {
+      msg = JSON.parse(text);
+    } catch {
+      return;
+    }
+    if (msg.type === 'bridge') {
+      this.info = { name: String(msg.name), platform: String(msg.platform), pair: !!msg.pair, protocol: Number(msg.protocol) };
+      if (this.info.protocol !== BRIDGE_PROTOCOL) this.error = `Bridge speaks protocol ${this.info.protocol}; this page expects ${BRIDGE_PROTOCOL}. Update one of them.`;
+      this.onChange?.();
+    } else if (msg.type === 'radio') {
+      this.radioOn = !!msg.on;
+      if (msg.error) this.error = `Bridge could not restart advertising: ${msg.error}`;
+      this.onChange?.();
+    } else if (msg.type === 'write' && typeof msg.ch === 'number' && typeof msg.data === 'string') {
+      this.onWrite?.(msg.ch, fromB64(msg.data));
+    }
+  }
+
+  private fail(error: string) {
+    this.error = error;
+    this.state = 'closed';
+    this.onChange?.();
+  }
+}

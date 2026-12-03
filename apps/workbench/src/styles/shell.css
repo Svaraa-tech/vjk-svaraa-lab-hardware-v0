@@ -2388,3 +2388,9 @@ button.feat-hw-link:hover {
 .pd-chip-power-off, .pd-chip-power-powering_off { border-color: var(--c-danger); color: var(--c-danger); }
 .pd-chip-power-resting { border-color: var(--c-muted); }
 @media (max-width: 720px) { .pd-parts li { grid-template-columns: 1fr; } }
+
+/* Phone link: virtual phone vs the real app over Bluetooth (BLE bridge) */
+.pd-link-panel { display: flex; flex-direction: column; gap: 0.4rem; padding: 0.6rem; border-radius: 0.6rem; border: 1px dashed var(--c-line); }
+.pd-link-panel.is-real { border: 1px solid #2869ff; background: color-mix(in srgb, #2869ff 6%, transparent); }
+.pd-link-panel p { margin: 0; }
+.pd-link-panel input { font-size: 0.75rem; padding: 0.15rem 0.35rem; }
