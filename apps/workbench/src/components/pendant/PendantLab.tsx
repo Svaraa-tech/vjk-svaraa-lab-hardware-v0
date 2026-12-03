@@ -96,7 +96,7 @@ function PendantFace({ sim, snap }: { sim: PendantSim; snap: SimSnapshot }) {
             className="pd-button"
             role="button"
             tabIndex={0}
-            aria-label="Gold SOS button: tap to talk, double-tap for bhajan, hold 3 seconds for SOS"
+            aria-label="Gold SOS button: tap to talk, double-tap for bhajan, hold 4 seconds for SOS"
             onPointerDown={(e) => {
               (e.target as Element).setPointerCapture?.(e.pointerId);
               press(true);
@@ -130,7 +130,7 @@ function PendantFace({ sim, snap }: { sim: PendantSim; snap: SimSnapshot }) {
             {s.playing.paused ? " (paused)" : ""}
           </>
         ) : (
-          <span className="muted">Tap = talk · double-tap = bhajan · hold 3 s = SOS</span>
+          <span className="muted">Tap = talk · double-tap = bhajan · hold 4 s = SOS</span>
         )}
       </p>
       <div className="pd-chips">

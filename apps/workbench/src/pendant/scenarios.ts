@@ -120,10 +120,10 @@ export const SCENARIOS: Scenario[] = [
     id: 'sos_manual',
     pillar: 'Rescue',
     title: 'Hold for SOS → daughter acknowledges',
-    summary: 'Hold 3 s: red face + alarm; server accepts; Anu taps “I’m on it”; pendant turns green.',
+    summary: 'Hold 4 s: red face + alarm; server accepts; Anu taps “I’m on it”; pendant turns green.',
     async run(sim, alive) {
-      sim.narrate('Amma holds the gold dot. The face fills red over 3 seconds.');
-      await sim.hold(3300);
+      sim.narrate('Amma holds the gold dot. The face fills red over 4 seconds.');
+      await sim.hold(4300);
       await sim.wait(4000);
       if (!alive()) return;
       const inc = sim.openIncident();
@@ -201,7 +201,7 @@ export const SCENARIOS: Scenario[] = [
       await sim.wait(5000);
       if (!alive()) return;
       sim.narrate('While the bhajan plays, Amma holds for SOS.');
-      await sim.hold(3300);
+      await sim.hold(4300);
       await sim.wait(5000);
       const inc = sim.openIncident();
       if (inc) sim.ack(inc);
@@ -224,7 +224,7 @@ export const SCENARIOS: Scenario[] = [
       await sim.wait(1500);
       if (!alive()) return;
       sim.narrate('Now Amma needs help. The local alarm sounds even though the phone is away.');
-      await sim.hold(3300);
+      await sim.hold(4300);
       await sim.wait(5000);
       sim.narrate('Phone comes back into range: the queued events go out in order.');
       sim.setInRange(true);
@@ -315,7 +315,7 @@ export const SCENARIOS: Scenario[] = [
       await sim.wait(5000);
       if (!alive()) return;
       sim.narrate('Off. The button does nothing now. Amma puts it on the charger.');
-      await sim.hold(3300);
+      await sim.hold(4300);
       sim.setBattery(5, true);
       await sim.wait(4000);
       await sim.waitQuiet();

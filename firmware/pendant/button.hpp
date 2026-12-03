@@ -1,8 +1,8 @@
 #pragma once
 // One-button gesture language (the gold dot).
-//   hold >= 3 s       -> Hold (fires while still held, once)
+//   hold >= 4 s       -> Hold (fires while still held, once)
 //   press < 600 ms    -> Tap, or DoubleTap when a second press follows within 350 ms
-//   press 600–3000 ms -> nothing (escape hatch for a hold the wearer abandons)
+//   press 600–4000 ms -> nothing (escape hatch for a hold the wearer abandons)
 // A button already down at boot is ignored until released (never a boot-time SOS).
 #include <cstdint>
 
@@ -12,7 +12,7 @@ enum class Gesture : uint8_t { None, Tap, DoubleTap, Hold };
 
 class Button {
  public:
-  static constexpr uint64_t kHoldMs = 3000;
+  static constexpr uint64_t kHoldMs = 4000;  // V1 decision (plan T-001 / T-090)
   static constexpr uint64_t kTapMaxMs = 600;
   static constexpr uint64_t kDoubleGapMs = 350;
 

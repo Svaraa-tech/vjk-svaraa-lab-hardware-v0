@@ -1165,7 +1165,7 @@ export class PendantSim {
 
   // ================================================================ scenario helpers
 
-  async hold(ms = 3300) {
+  async hold(ms = 4300) {
     this.button(true);
     await this.wait(ms);
     this.button(false);

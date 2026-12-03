@@ -111,7 +111,7 @@ The phone converts this to the JSON `DeviceEvent` in `contracts/device_event.sch
 
 | Code | kind | Critical | When |
 |---|---|---|---|
-| 1 | `sos.created` | yes | Hold 3 s; fall countdown expired; phone heard "help" (`voice.sos`); drill |
+| 1 | `sos.created` | yes | Hold 4 s; fall countdown expired; phone heard "help" (`voice.sos`); drill |
 | 2 | `sos.cancel_requested` | yes | Double-tap during a live SOS. The incident stays open until resolved. |
 | 3 | `device.heartbeat` | — | Every 15 min while linked (60 min while resting), on connect, at 20 % and 10 % battery |
 | 4–6 | `location.updated`, `location.tagged`, `drill.step` | — | Reserved (v1.0). The pendant has no GNSS. |
@@ -288,8 +288,8 @@ There is **no wearer gesture for "off"**: a long press is SOS. Battery warnings:
 |---|---|---|---|---|---|
 | Tap (< 0.6 s) | Talk (or **record a note** if no phone) | Stop | **Taken** | **"I'm okay"** (cancel) | — |
 | Double-tap | Play first bhajan on flash | Stop | Snooze 10 min | — | Cancel request (live only) |
-| Hold 3 s | **SOS** | **SOS** (music stops) | **SOS** | **SOS now** | — |
-| Press 0.6–3 s | nothing (abandoned hold) | | | | |
+| Hold 4 s | **SOS** | **SOS** (music stops) | **SOS** | **SOS now** | — |
+| Press 0.6–4 s | nothing (abandoned hold) | | | | |
 
 While listening, a second tap ends the request; while recording a note, a tap saves it. A button held at boot is ignored
 until released. With the privacy switch on, "talk" is refused with a spoken hint.
@@ -302,7 +302,7 @@ Computed by `Pendant::face()` in the firmware; the browser only paints them.
 |---|---|---|
 | Normal | dim green (phone) / dim amber (no phone); dark while resting | off |
 | Privacy on / battery ≤ 10 % | orange / red | — |
-| Holding the button | — | red, filling over 3 s |
+| Holding the button | — | red, filling over 4 s |
 | Fall check | amber | amber, draining over 20 s |
 | SOS sent / accepted | red pulse / red | red |
 | Family acknowledged | green | green |
@@ -315,7 +315,7 @@ Computed by `Pendant::face()` in the firmware; the browser only paints them.
 
 `contracts/pendant_ble_v2_vectors.json` holds byte-exact packets produced by the firmware core: connect (HELLO, STATUS,
 heartbeat, inventory reply), time sync, receipts, tap-to-talk with three microphone frames on AUDIO_TX, a 400-byte
-content copy (begin → CONTENT writes → commit → `stored`), a 3 s hold → `sos.created`, a signed `sos.update`, and one
+content copy (begin → CONTENT writes → commit → `stored`), a 4 s hold → `sos.created`, a signed `sos.update`, and one
 corrupted message. Your parser must turn each `packets` list into `expect`. Regenerate with
 `node tests/web/run_ble_vectors.mjs`; CI runs it with `--check`, so any change to the bytes fails the build until the
 vectors are updated together with this spec.
@@ -326,18 +326,18 @@ The second AUDIO_TX packet is `0001` + `e4d13600…`: the same ADPCM frame as th
 The SOS from that file arrives as two EVENT indications (182 + 71 bytes):
 
 ```
-fragment 0: 02 01 0600 00 02 e900 52f1 | ac 01 63 312e31 02 50 77cbc4a1… 03 6f 7376702d…
+fragment 0: 02 01 0600 00 02 e900 60e6 | ac 01 63 312e31 02 50 77cbc4a1… 03 6f 7376702d…
             │  │  │    │  │  │    │      │  │  └ "1.1"   │  └ 16-byte event_id  └ text(15) "svp-vector-0001"
             │  │  │    │  │  │    │      │  key 1         key 2
             │  │  │    │  │  │    │      CBOR map, 12 entries (the envelope, §4)
-            │  │  │    │  │  │    crc16 = 0xf152 over the whole 233-byte payload
+            │  │  │    │  │  │    crc16 = 0xe660 over the whole 233-byte payload
             │  │  │    │  │  total length = 233 (0x00e9, little endian)
             │  │  │    │  count = 2 fragments
             │  │  │    index 0
             │  │  msg_id = 6
             │  kind 1 = event
             version 2
-fragment 1: 02 01 0600 01 02 e900 52f1 | …remaining 61 payload bytes
+fragment 1: 02 01 0600 01 02 e900 60e6 | …remaining 61 payload bytes
 ```
 
 The phone joins the payloads, checks the length and CRC, decodes the CBOR and gets exactly the JSON in `expect`. That is

@@ -225,7 +225,7 @@ int main() {
     CHECK(count_kind(ph, Kind::Heartbeat) == 1);
     CHECK(ph.status.size() == 8);
   }
-  // 2. Manual SOS: hold 3 s -> one sos.created with the pendant's incident; ACK flow.
+  // 2. Manual SOS: hold 4 s -> one sos.created with the pendant's incident; ACK flow.
   {
     Pendant p(2, "svp-test");
     p.boot(0, false);
@@ -233,7 +233,7 @@ int main() {
     ph.connect();
     ph.press(2000);
     CHECK(count_kind(ph, Kind::SosCreated) == 0);  // abandoned hold: nothing
-    ph.press(3200);
+    ph.press(4200);
     CHECK(count_kind(ph, Kind::SosCreated) == 1);
     CHECK(p.sos().state().phase == Phase::Pending);
     Ev sos;
@@ -366,7 +366,7 @@ int main() {
     Pendant p(8, "svp-test");
     p.boot(0, false);
     Phone ph{p};
-    ph.press(3200);
+    ph.press(4200);
     CHECK(p.outbox().size() == 1);
     CHECK(ph.received.empty());
     ph.connect();
@@ -603,7 +603,7 @@ int main() {
     CHECK(count_kind(ph, Kind::PowerOff) == 1);
     ph.advance(4100);
     CHECK(p.power() == Power::Off && !p.linked());
-    ph.press(3200);
+    ph.press(4200);
     CHECK(p.sos().state().phase == Phase::Ready);  // off means off
     p.battery(40, true, ph.now);
     CHECK(p.power() == Power::Active);
@@ -617,7 +617,7 @@ int main() {
     p.boot(0, false);
     Phone ph{p};
     ph.connect();
-    ph.press(3200);
+    ph.press(4200);
     cbor::Writer by; by.map(1); by.key("by"); by.text("x");
     ph.command(Cmd::PowerOffCmd, by, true);
     CHECK(p.power() == Power::Active && count_kind(ph, Kind::PowerOff) == 0);

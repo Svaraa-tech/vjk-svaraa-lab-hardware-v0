@@ -144,12 +144,12 @@ export async function generate(): Promise<unknown> {
   command(Cmd.CONTENT_COMMIT, { transfer_id: 5 }, { transfer_id: 5 });
   collect('after content.commit');
 
-  // Wearer holds the button 3 s -> SOS.
+  // Wearer holds the button 4 s -> SOS.
   runTo(now + 400);
   core.button(true, now);
-  runTo(now + 3200);
+  runTo(now + 4200);
   core.button(false, now);
-  collect('hold 3 s');
+  collect('hold 4 s');
   const sos = lastEvents.find((e) => e.kind === 'sos.created');
   if (!sos?.incident_id) throw new Error('vector run: no sos.created');
   command(Cmd.EVENT_RECEIPT, { ids: [uuidToBytes(sos.event_id)], level: 'server' }, { ids: [sos.event_id], level: 'server' });

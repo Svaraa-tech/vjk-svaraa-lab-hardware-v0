@@ -599,7 +599,7 @@ void Pendant::on_gesture(Gesture g, uint64_t now) {
   for (auto& r : reminders_) if (r.st == Reminder::St::Ringing) ringing = &r;
 
   if (g == Gesture::Hold) {
-    log("gesture: hold 3 s");
+    log("gesture: hold 4 s");
     const Uuid inc = new_uuid();
     after_sos_start(core_.manual_sos(id(uuid_str(inc).c_str())), inc, "manual_button", now);
     return;
