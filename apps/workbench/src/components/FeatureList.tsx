@@ -6,6 +6,9 @@ import {
   MATURITY_LABEL,
   PILLAR_META,
   PILLAR_ORDER,
+  TEAM_PRIORITY_BADGE,
+  TEAM_PRIORITY_LABEL,
+  compareFeaturePriority,
   featureActors,
   featureSvaraas,
   type CareActor,
@@ -19,6 +22,8 @@ import {
   type Priority,
 } from "../data/featurePriority";
 import { HW_CAP, HW_CAP_ORDER, type HwCap } from "../data/hwCapabilities";
+import { featureMcuEquivalent } from "../data/mcuEquivalents";
+import { parsePendantPcb } from "../data/pcbParts";
 import { CatalogPdfButton } from "./CatalogPdfButton";
 
 const MATURITY_FILTERS: Array<FeatureMaturity | "all"> = [
@@ -69,7 +74,43 @@ function capTitle(c: HwCap) {
   }\nAlternatives: ${info.alternatives}`;
 }
 
-function HwChip({ cap, extra, optional }: { cap: HwCap; extra?: string; optional?: boolean }) {
+type OpenHardware = ((partId: string) => void) | undefined;
+
+function PartLinks({ parts, onOpenHardware }: { parts: string[]; onOpenHardware: OpenHardware }) {
+  return (
+    <span className="feat-hw-parts mono">
+      {parts.map((id, i) => (
+        <span key={id}>
+          {i ? "+" : null}
+          {onOpenHardware && /^B\d+$/.test(id) ? (
+            <button
+              type="button"
+              className="feat-hw-link"
+              title={`Open ${id} in Hardware tab`}
+              onClick={() => onOpenHardware(id)}
+            >
+              {id}
+            </button>
+          ) : (
+            id
+          )}
+        </span>
+      ))}
+    </span>
+  );
+}
+
+function HwChip({
+  cap,
+  extra,
+  optional,
+  onOpenHardware,
+}: {
+  cap: HwCap;
+  extra?: string;
+  optional?: boolean;
+  onOpenHardware?: OpenHardware;
+}) {
   const info = HW_CAP[cap];
   const cls = optional ? " is-optional" : info.inV0Bom ? "" : " is-gap";
   return (
@@ -80,18 +121,19 @@ function HwChip({ cap, extra, optional }: { cap: HwCap; extra?: string; optional
       {info.label}
       {optional ? " (optional)" : null}
       {extra ? <span className="feat-hw-parts mono">{extra}</span> : null}
+      {!extra && !optional ? <PartLinks parts={info.v0Parts} onOpenHardware={onOpenHardware} /> : null}
     </span>
   );
 }
 
-function HardwareNeeds({ feature }: { feature: FeatureItem }) {
+function HardwareNeeds({ feature, onOpenHardware }: { feature: FeatureItem; onOpenHardware?: OpenHardware }) {
   if (!feature.needs.length && !feature.optionalNeeds.length) {
     return <span className="muted">None on pendant — phone app / cloud only</span>;
   }
   return (
     <>
       {feature.needs.map((c) => (
-        <HwChip key={c} cap={c} extra={HW_CAP[c].v0Parts.join("+")} />
+        <HwChip key={c} cap={c} onOpenHardware={onOpenHardware} />
       ))}
       {feature.optionalNeeds.map((c) => (
         <HwChip key={c} cap={c} optional />
@@ -139,8 +181,17 @@ function ActorChips({ feature }: { feature: FeatureItem }) {
   );
 }
 
-function FeatureCard({ feature }: { feature: FeatureItem }) {
+function FeatureCard({
+  feature,
+  onOpenHardware,
+}: {
+  feature: FeatureItem;
+  onOpenHardware?: (partId: string) => void;
+}) {
   const subs = feature.subFeatures ?? [];
+  const mcuRaw =
+    feature.mcuEquivalent?.trim() || featureMcuEquivalent(feature.id);
+  const pcb = mcuRaw ? parsePendantPcb(mcuRaw) : null;
   return (
     <article
       className={`feat-card${feature.priority === "CUT" ? " is-cut" : ""}`}
@@ -148,13 +199,21 @@ function FeatureCard({ feature }: { feature: FeatureItem }) {
     >
       <div className="feat-card-top">
         <SvaraaBadges feature={feature} />
-        <PriorityBadge p={feature.priority} />
-        <span
-          className={maturityClass(feature.maturity)}
-          title={MATURITY_LABEL[feature.maturity]}
-        >
-          {MATURITY_BADGE[feature.maturity]}
-        </span>
+        <div className="feat-card-badges">
+          <PriorityBadge p={feature.priority} />
+          <span
+            className={`feat-pri feat-team-pri feat-team-${feature.teamPriority.toLowerCase()}`}
+            title={`Team roadmap: ${TEAM_PRIORITY_LABEL[feature.teamPriority]}`}
+          >
+            {TEAM_PRIORITY_BADGE[feature.teamPriority]}
+          </span>
+          <span
+            className={maturityClass(feature.maturity)}
+            title={MATURITY_LABEL[feature.maturity]}
+          >
+            {MATURITY_BADGE[feature.maturity]}
+          </span>
+        </div>
       </div>
       <header className="feat-card-head">
         <p className="feat-id mono">{feature.id}</p>
@@ -173,8 +232,30 @@ function FeatureCard({ feature }: { feature: FeatureItem }) {
         <dd>{feature.how}</dd>
         <dt>Pendant hardware</dt>
         <dd className="feat-hw">
-          <HardwareNeeds feature={feature} />
+          <HardwareNeeds feature={feature} onOpenHardware={onOpenHardware} />
         </dd>
+        {pcb && pcb.capsules.length ? (
+          <>
+            <dt>Pendant PCB</dt>
+            <dd className="feat-mcu">
+              <ul className="feat-mcu-capsules" aria-label="Production PCB parts">
+                {pcb.capsules.map((c) => (
+                  <li
+                    key={`${feature.id}-${c.id}`}
+                    className={`feat-mcu-capsule${
+                      c.primary ? " is-primary" : ""
+                    }${c.later ? " is-later" : ""}`}
+                    title={c.detail}
+                  >
+                    <span className="feat-mcu-id mono">{c.id}</span>
+                    <span className="feat-mcu-title">{c.title}</span>
+                  </li>
+                ))}
+              </ul>
+              {pcb.note ? <p className="feat-mcu-note">{pcb.note}</p> : null}
+            </dd>
+          </>
+        ) : null}
       </dl>
       {subs.length ? (
         <div className="feat-subs">
@@ -207,7 +288,11 @@ function FeatureCard({ feature }: { feature: FeatureItem }) {
   );
 }
 
-export function FeatureList() {
+export function FeatureList({
+  onOpenHardware,
+}: {
+  onOpenHardware?: (partId: string) => void;
+}) {
   const [q, setQ] = useState("");
   const [pillar, setPillar] = useState<SvaraaPillar | "all">("all");
   const [maturity, setMaturity] = useState<FeatureMaturity | "all">("all");
@@ -230,12 +315,17 @@ export function FeatureList() {
         return false;
       }
       if (!needle) return true;
+      const mcu = f.mcuEquivalent || featureMcuEquivalent(f.id) || "";
       const hay = [
         f.id,
         f.name,
         f.summary,
         f.elderWhy,
         f.how,
+        PRIORITY_LABEL[f.priority],
+        `team ${f.teamPriority}`,
+        TEAM_PRIORITY_LABEL[f.teamPriority],
+        mcu,
         ...svaraas,
         ...acts,
         f.priority,
@@ -255,17 +345,15 @@ export function FeatureList() {
   }, [q, pillar, maturity, actor, priority]);
 
   const byPillar = useMemo(() => {
-    return PILLAR_ORDER.map((p) => ({
-      pillar: p,
-      meta: PILLAR_META[p],
-      features: filtered
+    return PILLAR_ORDER.map((p) => {
+      const features = filtered
         .filter((f) => f.pillar === p)
-        .sort(
-          (a, b) =>
-            PRIORITY_ORDER.indexOf(a.priority) -
-            PRIORITY_ORDER.indexOf(b.priority),
-        ),
-    })).filter((g) => g.features.length > 0);
+        .slice()
+        .sort(compareFeaturePriority);
+      const counts = Object.fromEntries(PRIORITY_ORDER.map((x) => [x, 0])) as Record<Priority, number>;
+      for (const f of features) counts[f.priority] += 1;
+      return { pillar: p, meta: PILLAR_META[p], features, counts };
+    }).filter((g) => g.features.length > 0);
   }, [filtered]);
 
   const pillarCounts = useMemo(() => {
@@ -339,10 +427,12 @@ export function FeatureList() {
 
       <p className="integ-callout" role="note">
         {FEATURE_LIST.length} features · {subCount} sub-features. Every
-        feature carries a priority (P0 must-have → P3 exploratory, or flagged
-        not needed) and the pendant hardware it requires. Filter by Svaraa,
-        actor, maturity or priority. Non-clinical: no vital-sign claims. SOS does
-        not wait for GNSS. Privacy latch overrides remote unmute.
+        feature carries an engineering priority (P0 must-have → P3
+        exploratory, or flagged not needed), the team roadmap priority (P1
+        Must → P2 Need → P3 Nice) and the pendant hardware it requires. Filter
+        by Svaraa, actor, maturity or priority. Non-clinical: no vital-sign
+        claims. SOS does not wait for GNSS. Privacy latch overrides remote
+        unmute.
       </p>
 
       <section className="feat-pri-summary" aria-label="Priority summary">
@@ -424,7 +514,7 @@ export function FeatureList() {
           <input
             type="search"
             className="feat-search"
-            placeholder="Search features, hardware, tags…"
+            placeholder="Search features, hardware, MCU, tags…"
             value={q}
             onChange={(e) => setQ(e.target.value)}
             aria-label="Search features"
@@ -467,7 +557,7 @@ export function FeatureList() {
             <option value="all">All priorities</option>
             {PRIORITY_ORDER.map((p) => (
               <option key={p} value={p}>
-                {PRIORITY_LABEL[p]}
+                {PRIORITY_LABEL[p]} ({priorityCounts[p]})
               </option>
             ))}
           </select>
@@ -485,10 +575,19 @@ export function FeatureList() {
             </p>
             <h3 className="feat-section-title">{g.pillar}</h3>
             <p className="feat-section-tagline">{g.meta.tagline}</p>
+            <p className="feat-section-pri mono">
+              Ordered P0→P3 · {PRIORITY_ORDER.filter((x) => g.counts[x])
+                .map((x) => `${x === "CUT" ? "Flagged" : x} ${g.counts[x]}`)
+                .join(" · ")}
+            </p>
           </header>
           <div className="feat-grid">
             {g.features.map((f) => (
-              <FeatureCard key={f.id} feature={f} />
+              <FeatureCard
+                key={f.id}
+                feature={f}
+                onOpenHardware={onOpenHardware}
+              />
             ))}
           </div>
         </section>

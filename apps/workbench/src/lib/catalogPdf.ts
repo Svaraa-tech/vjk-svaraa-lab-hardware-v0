@@ -11,12 +11,15 @@ import {
   MATURITY_LABEL,
   PILLAR_META,
   PILLAR_ORDER,
+  TEAM_PRIORITY_LABEL,
+  compareFeaturePriority,
   featureActors,
   featureSvaraas,
   type FeatureItem,
 } from "../data/featureList";
 import { PRIORITY_LABEL, PRIORITY_ORDER } from "../data/featurePriority";
 import { HW_CAP } from "../data/hwCapabilities";
+import { featureMcuEquivalent } from "../data/mcuEquivalents";
 
 const MARGIN = 14;
 const PAGE_W = 210;
@@ -166,20 +169,23 @@ function writeFeatures(s: DocState) {
   );
   para(
     s,
-    `${FEATURE_LIST.length} features and ${subCount} sub-features for elder care on svaraa.ai. Wearers ↔ caretakers/guardians are many-to-many. Each feature lists priority (P0 must-have … P3 exploratory, or flagged not needed), primary Svaraa, cross-links, actors, maturity, required pendant hardware, and sub-features.`,
+    `${FEATURE_LIST.length} features and ${subCount} sub-features for elder care on svaraa.ai. Wearers ↔ caretakers/guardians are many-to-many. Each feature lists engineering priority (P0 must-have … P3 exploratory, or flagged not needed), team roadmap priority (P1 Must / P2 Need / P3 Nice), primary Svaraa, cross-links, actors, maturity, required pendant hardware, Pendant PCB parts and sub-features. Within each Svaraa, features are ordered by engineering priority, then team priority.`,
     9,
   );
 
   for (const pillar of PILLAR_ORDER) {
-    const feats = FEATURE_LIST.filter((f) => f.pillar === pillar).sort(
-      (a, b) =>
-        PRIORITY_ORDER.indexOf(a.priority) - PRIORITY_ORDER.indexOf(b.priority),
-    );
+    const feats = FEATURE_LIST.filter((f) => f.pillar === pillar)
+      .slice()
+      .sort(compareFeaturePriority);
     if (!feats.length) continue;
     const meta = PILLAR_META[pillar];
+    const counts = PRIORITY_ORDER.map((p) => [p, feats.filter((f) => f.priority === p).length] as const)
+      .filter(([, n]) => n)
+      .map(([p, n]) => `${p === "CUT" ? "Flagged" : p} ${n}`)
+      .join(" / ");
     subheading(
       s,
-      `${meta.num}  ${pillar} — ${meta.tagline}  (${feats.length})`,
+      `${meta.num}  ${pillar} — ${meta.tagline}  (${feats.length}; ${counts})`,
     );
     for (const f of feats) {
       writeFeature(s, f);
@@ -214,7 +220,7 @@ function writeFeature(s: DocState, f: FeatureItem) {
   s.doc.setTextColor(110);
   const metaLine = wrap(
     s.doc,
-    `Svaraa: ${svaraas}  |  Actors: ${actors}  |  ${MATURITY_LABEL[f.maturity]}`,
+    `${PRIORITY_LABEL[f.priority]}  |  Team ${TEAM_PRIORITY_LABEL[f.teamPriority]}  |  Svaraa: ${svaraas}  |  Actors: ${actors}  |  ${MATURITY_LABEL[f.maturity]}`,
     8,
   );
   for (const line of metaLine) {
@@ -237,6 +243,10 @@ function writeFeature(s: DocState, f: FeatureItem) {
     "Pendant hardware",
     hw.length ? hw.join(", ") : "None on pendant — phone app / cloud only",
   );
+  const mcu = (f.mcuEquivalent || featureMcuEquivalent(f.id) || "")
+    .replace(/^MCU:\s*/i, "")
+    .trim();
+  if (mcu) labeled(s, "Pendant PCB", mcu);
   if (f.tags?.length) labeled(s, "Tags", f.tags.join(", "));
 
   if (f.subFeatures?.length) {

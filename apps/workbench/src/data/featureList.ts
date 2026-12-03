@@ -1,5 +1,5 @@
 /** Product feature backlog for Svaraa elder-care — mapped to pendant hardware capabilities. */
-import { FEATURE_PRIORITY, type Priority } from "./featurePriority";
+import { FEATURE_PRIORITY, PRIORITY_ORDER, type Priority } from "./featurePriority";
 import type { HwCap } from "./hwCapabilities";
 
 export type SvaraaPillar =
@@ -18,6 +18,9 @@ export type FeatureMaturity =
   | "needs_phone"
   | "needs_cloud"
   | "later_gated";
+
+/** Team roadmap priority (from the feature/priority spreadsheet). */
+export type TeamPriority = "P1" | "P2" | "P3";
 
 /** Who the feature serves in a many-to-many care graph. */
 export type CareActor =
@@ -50,13 +53,20 @@ export type FeatureItem = {
   elderWhy: string;
   how: string;
   maturity: FeatureMaturity;
-  /** P0–P3 or CUT — see featurePriority.ts. */
+  /** P0–P3 or CUT — engineering assessment, see featurePriority.ts. */
   priority: Priority;
   priorityWhy: string;
+  /** Team roadmap priority (P1 Must · P2 Need · P3 Good to have) — Svaraa_Feature_Priority_Hardware.xlsx. */
+  teamPriority: TeamPriority;
   /** Pendant hardware capabilities required (empty = phone/cloud only). */
   needs: HwCap[];
   /** Hardware that improves the feature but is not required. */
   optionalNeeds: HwCap[];
+  /**
+   * Custom PCB / Svaraa Pendant microcontroller + production parts mapping.
+   * Sourced from Svaraa_Feature_Priority_Hardware.xlsx (see mcuEquivalents.ts).
+   */
+  mcuEquivalent?: string;
   /** Many-to-many: who acts / who receives. Defaults to wearer if omitted. */
   actors?: CareActor[];
   subFeatures?: FeatureSub[];
@@ -154,6 +164,31 @@ export const MATURITY_BADGE: Record<FeatureMaturity, string> = {
   later_gated: "Later / gated",
 };
 
+export const TEAM_PRIORITY_LABEL: Record<TeamPriority, string> = {
+  P1: "P1 · Must have",
+  P2: "P2 · Need to have",
+  P3: "P3 · Good to have",
+};
+
+export const TEAM_PRIORITY_BADGE: Record<TeamPriority, string> = {
+  P1: "Team P1",
+  P2: "Team P2",
+  P3: "Team P3",
+};
+
+export const TEAM_PRIORITY_ORDER: TeamPriority[] = ["P1", "P2", "P3"];
+
+/** Sort key: assessment priority (P0→CUT), then team priority (P1→P3), then id. */
+export function compareFeaturePriority(a: FeatureItem, b: FeatureItem): number {
+  const pa = PRIORITY_ORDER.indexOf(a.priority);
+  const pb = PRIORITY_ORDER.indexOf(b.priority);
+  if (pa !== pb) return pa - pb;
+  const ta = TEAM_PRIORITY_ORDER.indexOf(a.teamPriority);
+  const tb = TEAM_PRIORITY_ORDER.indexOf(b.teamPriority);
+  if (ta !== tb) return ta - tb;
+  return a.id.localeCompare(b.id);
+}
+
 function actors(...a: CareActor[]): CareActor[] {
   return a;
 }
@@ -169,6 +204,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Dawn ritual without finding a phone or remembering an app path.",
     how: "INMP441 capture → BLE/phone ASR or on-device keyword → MAX98357 playback of cached audio.",
     maturity: "needs_phone",
+    teamPriority: "P1",
     actors: actors("wearer"),
     subFeatures: [
       {
@@ -195,6 +231,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Familiar language and cadence reduce friction and anxiety.",
     how: "Preferences stored on phone/cloud; pendant only receives playlist IDs + cached clips.",
     maturity: "needs_cloud",
+    teamPriority: "P1",
     actors: actors("wearer"),
     tags: ["i18n"],
   },
@@ -207,6 +244,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Anchors the day when memory for clocks is unreliable.",
     how: "Phone schedules offline reminder; buzzer/haptic + speaker at fire time.",
     maturity: "needs_phone",
+    teamPriority: "P2",
     actors: actors("wearer"),
     tags: ["schedule"],
   },
@@ -219,6 +257,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Non-verbal comfort for evenings and hospital waiting.",
     how: "Cached loops on phone; pendant plays via I2S amp; px0 soft warm status.",
     maturity: "needs_phone",
+    teamPriority: "P3",
     actors: actors("wearer"),
     tags: ["audio"],
   },
@@ -231,6 +270,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Avoids startling elders with sudden loud playback.",
     how: "Command over BLE; amp gain table; status LED confirms change.",
     maturity: "needs_phone",
+    teamPriority: "P2",
     actors: actors("wearer"),
   },
   {
@@ -241,6 +281,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Missed a line of mantra without restarting the whole track.",
     how: "Phone seeks in stream; pendant confirms with short haptic.",
     maturity: "needs_phone",
+    teamPriority: "P3",
     actors: actors("wearer"),
   },
   {
@@ -252,6 +293,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Ritual must not depend on Wi-Fi quality at 5 a.m.",
     how: "BLE push of audio blobs when docked/charging; local playlist on phone or future SPI flash.",
     maturity: "product_path",
+    teamPriority: "P1",
     actors: actors("wearer"),
     tags: ["offline"],
   },
@@ -264,6 +306,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Keeps cultural rhythm without family having to queue tracks daily.",
     how: "Cloud calendar → phone packs → Recite playlist swap.",
     maturity: "needs_cloud",
+    teamPriority: "P3",
     actors: actors("wearer"),
   },
   {
@@ -275,6 +318,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Trust: no algorithm surprise, only known voices and songs.",
     how: "Family app upload + review; device receives signed playlist.",
     maturity: "needs_cloud",
+    teamPriority: "P2",
     actors: actors("wearer"),
   },
   {
@@ -287,6 +331,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Safety must never compete with devotion for the speaker.",
     how: "Firmware audio mux: alarm path owns amp; Recite paused in Pending+.",
     maturity: "v0_bench",
+    teamPriority: "P1",
     actors: actors("wearer"),
     tags: ["safety"],
   },
@@ -298,6 +343,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Signals night without a screen clock.",
     how: "Timed fade curve on amp + px bank.",
     maturity: "product_path",
+    teamPriority: "P3",
     actors: actors("wearer"),
   },
   {
@@ -309,6 +355,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Active participation for cognition and devotion.",
     how: "VAD on mic to detect pause end; playback resume.",
     maturity: "needs_phone",
+    teamPriority: "P3",
     actors: actors("wearer"),
   },
 
@@ -322,6 +369,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "No menus — speech is the interface.",
     how: "I2S mic → phone ASR/LLM → TTS → amp; Nicla wake optional.",
     maturity: "needs_phone",
+    teamPriority: "P1",
     actors: actors("wearer", "guardian"),
     tags: ["voice", "llm"],
   },
@@ -334,6 +382,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Avoids cold, generic chatbot tone that elders abandon.",
     how: "Phone/cloud session context; pendant streams short turns only.",
     maturity: "needs_cloud",
+    teamPriority: "P1",
     actors: actors("wearer", "guardian"),
   },
   {
@@ -345,6 +394,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Agency: Svaraa suggests, never silently schedules critical care.",
     how: "LLM proposes; local confirm via voice or button; then Remind create.",
     maturity: "needs_cloud",
+    teamPriority: "P1",
     actors: actors("wearer", "guardian"),
   },
   {
@@ -356,6 +406,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Privacy and battery while remaining responsive.",
     how: "Nicla private I2C wake event → Nano opens conversational mic window.",
     maturity: "product_path",
+    teamPriority: "P2",
     actors: actors("wearer", "guardian"),
     tags: ["privacy", "wake"],
   },
@@ -367,6 +418,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Natural dialogue; elders don’t wait politely for robots.",
     how: "Full-duplex-ish: mic VAD cancels playback path.",
     maturity: "needs_phone",
+    teamPriority: "P2",
     actors: actors("wearer", "guardian"),
   },
   {
@@ -379,6 +431,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Reduces ‘I’m bothering them’ friction for simple check-ins.",
     how: "Intent → family notification draft → wearer confirm.",
     maturity: "needs_cloud",
+    teamPriority: "P2",
     actors: actors("wearer", "guardian"),
   },
   {
@@ -390,6 +443,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Anxiety drops when they’ve rehearsed what to say.",
     how: "Recall pulls appointment; Respond coaches; Repository can save notes.",
     maturity: "needs_cloud",
+    teamPriority: "P3",
     actors: actors("wearer", "guardian"),
   },
   {
@@ -400,6 +454,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Hearing loss is common; speed is a accessibility feature.",
     how: "TTS profile + amp EQ; haptic ticks optional.",
     maturity: "needs_phone",
+    teamPriority: "P1",
     actors: actors("wearer", "guardian"),
     tags: ["a11y"],
   },
@@ -412,6 +467,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Doesn’t wake a spouse or night ward.",
     how: "Schedule gate on Respond volume + length policy.",
     maturity: "product_path",
+    teamPriority: "P2",
     actors: actors("wearer", "guardian"),
   },
   {
@@ -423,6 +479,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Something useful still answers when cloud is gone.",
     how: "On-device intent table + canned TTS clips.",
     maturity: "product_path",
+    teamPriority: "P2",
     actors: actors("wearer", "guardian"),
     tags: ["offline"],
   },
@@ -434,6 +491,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Real family speech is code-switched — product must match.",
     how: "ASR multilingual model; language preference bias.",
     maturity: "needs_cloud",
+    teamPriority: "P1",
     actors: actors("wearer", "guardian"),
     tags: ["i18n"],
   },
@@ -445,6 +503,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Onboarding without a manual.",
     how: "Scripted Respond flow with examples that launch other pillars.",
     maturity: "needs_phone",
+    teamPriority: "P2",
     actors: actors("wearer", "guardian"),
   },
   {
@@ -456,6 +515,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Warmth without medical overclaim.",
     how: "Prosody features on phone; response policy — not a clinical label.",
     maturity: "needs_cloud",
+    teamPriority: "P3",
     actors: actors("wearer", "guardian"),
     tags: ["ethics"],
   },
@@ -468,6 +528,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Wrong person’s meds reminder is dangerous.",
     how: "Voice enrollment on phone; reject unknown speakers for care actions.",
     maturity: "needs_cloud",
+    teamPriority: "P2",
     actors: actors("wearer", "guardian"),
     tags: ["safety"],
   },
@@ -482,6 +543,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Pill boxes alone don’t speak when attention drifts.",
     how: "Scheduler on phone; offline fire via BLE/local clock; amp + haptic.",
     maturity: "needs_phone",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["meds"],
   },
@@ -493,6 +555,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Closes the loop without opening an app.",
     how: "Short ASR window after prompt; logs to family app.",
     maturity: "needs_phone",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["meds"],
   },
@@ -505,6 +568,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Critical doses can’t be a single soft chime.",
     how: "Escalation policy engine; never auto-SOS for missed pill alone.",
     maturity: "needs_cloud",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["meds", "safety"],
   },
@@ -516,6 +580,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Dehydration is common and under-noticed.",
     how: "Soft haptic + short spoken line; family can tune frequency.",
     maturity: "needs_phone",
+    teamPriority: "P3",
     actors: actors("both_ends"),
   },
   {
@@ -526,6 +591,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Missed appointments cascade into health risk and family stress.",
     how: "Calendar sync → Remind instances with travel buffer.",
     maturity: "needs_cloud",
+    teamPriority: "P2",
     actors: actors("both_ends"),
   },
   {
@@ -537,6 +603,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Core promise on svaraa.ai — works without another screen.",
     how: "Push next 24–72h schedule to device RTC; local fire + deferred sync.",
     maturity: "product_path",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["offline"],
   },
@@ -548,6 +615,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Life isn’t only pills — routines keep independence.",
     how: "Family app CRUD; device receives signed reminder objects.",
     maturity: "needs_cloud",
+    teamPriority: "P2",
     actors: actors("both_ends"),
   },
   {
@@ -559,6 +627,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Devotion and routine reinforce each other.",
     how: "Remind fires → optional Recite launch.",
     maturity: "needs_phone",
+    teamPriority: "P3",
     actors: actors("both_ends"),
   },
   {
@@ -570,6 +639,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Encourages logging without buying a clinical meter into the pendant.",
     how: "Voice capture → structured note in Repository; family sees trend.",
     maturity: "needs_cloud",
+    teamPriority: "P3",
     actors: actors("both_ends"),
     tags: ["ethics", "non-clinical"],
   },
@@ -581,6 +651,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Works in temples, libraries, shared rooms.",
     how: "px bank short green pulse on ack.",
     maturity: "v0_bench",
+    teamPriority: "P2",
     actors: actors("both_ends"),
   },
   {
@@ -591,6 +662,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Pilgrimage and visiting kids abroad break fixed clocks.",
     how: "Cloud TZ update; device reschedules local queue.",
     maturity: "needs_cloud",
+    teamPriority: "P3",
     actors: actors("both_ends"),
   },
   {
@@ -602,6 +674,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Double dosing is a top medication error.",
     how: "Local + cloud dose window policy.",
     maturity: "needs_cloud",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["meds", "safety"],
   },
@@ -613,6 +686,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Running out mid-week is a common failure mode.",
     how: "Inventory field on med object; Remind + family notification.",
     maturity: "needs_cloud",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     tags: ["meds"],
   },
@@ -624,6 +698,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Endless snooze ≈ missed care.",
     how: "Policy counter on reminder instance.",
     maturity: "needs_cloud",
+    teamPriority: "P2",
     actors: actors("both_ends"),
   },
 
@@ -637,6 +712,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "One intentional gesture — no app gymnastics in crisis.",
     how: "Debounce ~20 ms; qualify; phase machine Pending → server → ACK.",
     maturity: "v0_bench",
+    teamPriority: "P1",
     actors: actors("care_circle", "wearer"),
     tags: ["sos", "safety"],
   },
@@ -649,6 +725,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Nearby people see/hear distress even if phone is silent.",
     how: "Firmware SOS palette; buzzer path survives assistant failure.",
     maturity: "v0_bench",
+    teamPriority: "P1",
     actors: actors("care_circle", "wearer"),
     tags: ["sos"],
   },
@@ -662,6 +739,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Nobody is left hoping a single busy child saw one push.",
     how: "Cloud incident + ordered contact graph; ACK is human not ATT.",
     maturity: "needs_cloud",
+    teamPriority: "P1",
     actors: actors("care_circle", "wearer"),
     tags: ["sos", "family"],
   },
@@ -674,6 +752,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Reduces false alarms while catching silent falls.",
     how: "Nicla IMU heuristics → prealert amber → escalate or cancel.",
     maturity: "product_path",
+    teamPriority: "P1",
     actors: actors("care_circle", "wearer"),
     tags: ["fall", "sos"],
   },
@@ -686,6 +765,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Families need ‘where’ but delay kills.",
     how: "MAX-M10S best-effort; payload location.source may be none.",
     maturity: "product_path",
+    teamPriority: "P2",
     actors: actors("care_circle", "wearer"),
     tags: ["gnss", "sos"],
   },
@@ -698,6 +778,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Wearer needs felt proof that someone knows.",
     how: "authenticated_return → pixel/buzzer state machine.",
     maturity: "needs_phone",
+    teamPriority: "P1",
     actors: actors("care_circle", "wearer"),
     tags: ["sos"],
   },
@@ -710,6 +791,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Auditability for families and future care teams.",
     how: "BLE/cloud incident APIs per integration guide.",
     maturity: "needs_cloud",
+    teamPriority: "P1",
     actors: actors("care_circle", "wearer"),
     tags: ["sos"],
   },
@@ -721,6 +803,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Muscle memory without terrifying neighbours.",
     how: "drill_id in DeviceEvent; distinct pixel pattern.",
     maturity: "needs_cloud",
+    teamPriority: "P2",
     actors: actors("care_circle", "wearer"),
   },
   {
@@ -732,6 +815,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Walks without the phone still need a lifeline.",
     how: "UART/power-qualified modem; data incident uplink + SIM.",
     maturity: "later_gated",
+    teamPriority: "P3",
     actors: actors("care_circle", "wearer"),
     tags: ["cellular", "sos"],
   },
@@ -744,6 +828,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "When family is unreachable across time zones.",
     how: "Cloud routing policy; pendant UX identical — backend differs.",
     maturity: "needs_cloud",
+    teamPriority: "P3",
     actors: actors("care_circle", "wearer"),
     tags: ["family"],
   },
@@ -756,6 +841,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Extra context for caregivers reviewing an incident.",
     how: "Pressure samples attached to incident extras — not a fall detector alone.",
     maturity: "product_path",
+    teamPriority: "P3",
     actors: actors("care_circle", "wearer"),
     tags: ["sensors"],
   },
@@ -768,6 +854,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Helps understand ‘I fell in the bathroom’ vs false press.",
     how: "Ring buffer on phone; consent flag; encrypted upload.",
     maturity: "needs_cloud",
+    teamPriority: "P3",
     actors: actors("care_circle", "wearer"),
     tags: ["privacy", "ethics"],
   },
@@ -779,6 +866,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Stops duplicate ambulance calls and family confusion.",
     how: "Incident revision + ack authority rules.",
     maturity: "needs_cloud",
+    teamPriority: "P1",
     actors: actors("care_circle", "wearer"),
   },
   {
@@ -789,6 +877,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Drawer false alarms destroy trust.",
     how: "Supervisor / wear sensor on manufacturer PCB.",
     maturity: "later_gated",
+    teamPriority: "P3",
     actors: actors("care_circle", "wearer"),
   },
   {
@@ -800,6 +889,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Lost pendant under a cushion is a real failure mode.",
     how: "Independent DK bring-up; legal Find My program separately.",
     maturity: "later_gated",
+    teamPriority: "P3",
     actors: actors("care_circle", "wearer"),
     tags: ["find-my"],
   },
@@ -814,6 +904,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Orients the day without a news crawl of anxiety.",
     how: "Cloud assemble → TTS → pendant; calm-mode length caps.",
     maturity: "needs_cloud",
+    teamPriority: "P1",
     actors: actors("both_ends"),
   },
   {
@@ -824,6 +915,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Working memory support without a calendar UI.",
     how: "Calendar + Remind merge; spoken list with confirm.",
     maturity: "needs_cloud",
+    teamPriority: "P1",
     actors: actors("both_ends"),
   },
   {
@@ -835,6 +927,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Doomscrolling harms older adults with anxiety.",
     how: "Editorial filter + preference; TTS only.",
     maturity: "needs_cloud",
+    teamPriority: "P3",
     actors: actors("both_ends"),
     tags: ["ethics"],
   },
@@ -846,6 +939,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Prayer in Sanskrit/Tamil; news in Hindi — common pattern.",
     how: "Per-pillar locale settings.",
     maturity: "needs_cloud",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["i18n"],
   },
@@ -857,6 +951,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Reduces FOMO and missed care instructions.",
     how: "Unread queue on phone; spoken digest.",
     maturity: "needs_cloud",
+    teamPriority: "P2",
     actors: actors("both_ends"),
   },
   {
@@ -867,6 +962,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Self-awareness before family weekly report.",
     how: "Aggregate Remind logs → TTS.",
     maturity: "needs_cloud",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     tags: ["meds"],
   },
@@ -879,6 +975,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Distant kids get signal without interrogating Amma daily.",
     how: "Cloud analytics → family app; optional spoken teaser on pendant.",
     maturity: "needs_cloud",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     tags: ["family"],
   },
@@ -890,6 +987,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Travel anxiety before visits.",
     how: "GNSS + maps on phone; spoken ETA only with consent.",
     maturity: "needs_phone",
+    teamPriority: "P3",
     actors: actors("both_ends"),
     tags: ["gnss"],
   },
@@ -901,6 +999,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Preserves social bonds that loneliness erodes.",
     how: "Family calendar events → Recall prompt → Respond dial intent.",
     maturity: "needs_cloud",
+    teamPriority: "P3",
     actors: actors("both_ends"),
   },
   {
@@ -912,6 +1011,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Validates felt experience without medicalising.",
     how: "BMP390 + weather API → careful copy.",
     maturity: "needs_cloud",
+    teamPriority: "P3",
     actors: actors("both_ends"),
     tags: ["non-clinical"],
   },
@@ -923,6 +1023,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Sleep is care.",
     how: "Priority lanes in notification policy.",
     maturity: "needs_cloud",
+    teamPriority: "P1",
     actors: actors("both_ends"),
   },
   {
@@ -934,6 +1035,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Warmth that isn’t a phone call demand.",
     how: "Family app upload → BLE audio → amp.",
     maturity: "needs_phone",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     tags: ["family"],
   },
@@ -949,6 +1051,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Memory support without always-on recording.",
     how: "Privacy latch + explicit consent prompt; mic window; encrypt upload.",
     maturity: "needs_phone",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["privacy"],
   },
@@ -960,6 +1063,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Elders leave clinics unsure what was said.",
     how: "ASR + summariser; wearer reviews before save.",
     maturity: "needs_cloud",
+    teamPriority: "P2",
     actors: actors("both_ends"),
   },
   {
@@ -970,6 +1074,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Dignity and GDPR/DPDP-shaped consent.",
     how: "Pending inbox in family app + pendant confirm.",
     maturity: "needs_cloud",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["privacy", "ethics"],
   },
@@ -982,6 +1087,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Legacy for grandchildren; cognitive engagement.",
     how: "Respond interview → Repository asset; Gold ‘memory keeper’.",
     maturity: "needs_cloud",
+    teamPriority: "P3",
     actors: actors("both_ends"),
   },
   {
@@ -992,6 +1098,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Trends for family/doctor sharing on higher tiers.",
     how: "Structured prompts; tags; export PDF for visit.",
     maturity: "needs_cloud",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     tags: ["non-clinical"],
   },
@@ -1003,6 +1110,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Care continuity across providers.",
     how: "Access-controlled share links; audit log.",
     maturity: "needs_cloud",
+    teamPriority: "P3",
     actors: actors("both_ends"),
     tags: ["family"],
   },
@@ -1015,6 +1123,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Trust is the product — hardware-enforced.",
     how: "S2 latch → firmware mic path off; status LED.",
     maturity: "v0_bench",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["privacy"],
   },
@@ -1026,6 +1135,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Minimise sensitive speech lingering in the cloud.",
     how: "Retention jobs; pendant can wipe local buffers on privacy-on.",
     maturity: "needs_cloud",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     tags: ["privacy"],
   },
@@ -1037,6 +1147,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Bridges paper prescriptions into spoken care.",
     how: "Phone OCR → med entities → Remind create with review.",
     maturity: "needs_cloud",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     tags: ["meds"],
   },
@@ -1048,6 +1159,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Positive memories, not surveillance.",
     how: "Explicit session flag; review gate.",
     maturity: "needs_cloud",
+    teamPriority: "P3",
     actors: actors("both_ends"),
     tags: ["ethics"],
   },
@@ -1059,6 +1171,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Clinic basements kill radios.",
     how: "Phone/device buffer + encrypted sync.",
     maturity: "product_path",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     tags: ["offline"],
   },
@@ -1070,6 +1183,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Retrieval without typing.",
     how: "Cloud search → TTS results with confirm to open.",
     maturity: "needs_cloud",
+    teamPriority: "P3",
     actors: actors("both_ends"),
   },
 
@@ -1082,6 +1196,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Movement without a YouTube UI or balance risk from screens.",
     how: "Scripted audio; IMU can detect gross participation — not form scoring.",
     maturity: "needs_phone",
+    teamPriority: "P2",
     actors: actors("wearer", "guardian"),
     tags: ["movement"],
   },
@@ -1093,6 +1208,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Mental engagement that doesn’t feel like a test.",
     how: "Respond-style turns; scoring optional and private.",
     maturity: "needs_cloud",
+    teamPriority: "P2",
     actors: actors("wearer", "guardian"),
   },
   {
@@ -1103,6 +1219,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Pressure backfires for older adults.",
     how: "Copy & policy: never punish misses in UI or voice.",
     maturity: "needs_cloud",
+    teamPriority: "P1",
     actors: actors("wearer", "guardian"),
     tags: ["ethics"],
   },
@@ -1114,6 +1231,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Anxiety tool that’s private and screen-free.",
     how: "px bank breathe pattern + spoken pace.",
     maturity: "product_path",
+    teamPriority: "P2",
     actors: actors("wearer", "guardian"),
   },
   {
@@ -1124,6 +1242,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Joyful movement > clinical exercise tone.",
     how: "Audio mix of bed + coach voice.",
     maturity: "needs_phone",
+    teamPriority: "P3",
     actors: actors("wearer", "guardian"),
   },
   {
@@ -1134,6 +1253,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Connection is the real cognitive benefit.",
     how: "Family app session; dual-presence prompts.",
     maturity: "needs_cloud",
+    teamPriority: "P3",
     actors: actors("wearer", "guardian"),
     tags: ["family"],
   },
@@ -1145,6 +1265,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Do no harm during ‘exercise’.",
     how: "Content tags + confirm gate; IMU abort if hard impact.",
     maturity: "needs_phone",
+    teamPriority: "P1",
     actors: actors("wearer", "guardian"),
     tags: ["safety"],
   },
@@ -1156,6 +1277,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Habit stacking with existing briefing.",
     how: "Recall → optional Riddle launch.",
     maturity: "needs_cloud",
+    teamPriority: "P3",
     actors: actors("wearer", "guardian"),
   },
   {
@@ -1166,6 +1288,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Cognitive load ≠ hearing load.",
     how: "TTS timing profiles; ‘again’ intent.",
     maturity: "needs_phone",
+    teamPriority: "P2",
     actors: actors("wearer", "guardian"),
     tags: ["a11y"],
   },
@@ -1177,6 +1300,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Motivation without humiliation.",
     how: "Local counters; family sees only if shared.",
     maturity: "needs_cloud",
+    teamPriority: "P3",
     actors: actors("wearer", "guardian"),
   },
 
@@ -1189,6 +1313,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "No screens, no apps to learn for the wearer.",
     how: "S1 qualified hold; pixels/haptic confirm.",
     maturity: "v0_bench",
+    teamPriority: "P1",
     actors: actors("both_ends"),
   },
   {
@@ -1200,6 +1325,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Works when hearing or ambient noise fails.",
     how: "Grove motor patterns; never bare motor on GPIO.",
     maturity: "v0_bench",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["a11y"],
   },
@@ -1212,6 +1338,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Family nearby can see state; wearer gets confirmation.",
     how: "5 logical pixels via AHCT125 level shift; indices 5–19 off.",
     maturity: "v0_bench",
+    teamPriority: "P1",
     actors: actors("both_ends"),
   },
   {
@@ -1222,6 +1349,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Trust: listening only when chosen.",
     how: "S2 → firmware policy; remote unmute blocked.",
     maturity: "v0_bench",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["privacy"],
   },
@@ -1233,6 +1361,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Misplaced under a cushion is common.",
     how: "BLE command → pixels + haptic; Find My network is later/gated.",
     maturity: "needs_phone",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     tags: ["find-my"],
   },
@@ -1244,6 +1373,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Safety features are only as good as the link.",
     how: "Service/characteristics per BLE integration guide.",
     maturity: "needs_phone",
+    teamPriority: "P1",
     actors: actors("both_ends"),
   },
   {
@@ -1254,6 +1384,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Flaky networks must not create SOS storms.",
     how: "Phone queue + Idempotency-Key = event_id.",
     maturity: "needs_phone",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["offline"],
   },
@@ -1266,6 +1397,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Bench safety → wearable power-path discipline later.",
     how: "B24–B26 practice; LiPo path gated with engineer.",
     maturity: "v0_bench",
+    teamPriority: "P1",
     actors: actors("both_ends"),
   },
   {
@@ -1276,6 +1408,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Older hands struggle with tiny USB-C daily.",
     how: "V0 uses USB data cables; product puck is industrial design + B31.",
     maturity: "later_gated",
+    teamPriority: "P3",
     actors: actors("both_ends"),
   },
   {
@@ -1286,6 +1419,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Peace of mind without hovering calls.",
     how: "Cloud presence + Reminder/SOS projections.",
     maturity: "needs_cloud",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     tags: ["family"],
   },
@@ -1297,6 +1431,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Core brand promise for Indian-origin families.",
     how: "TTS packs on phone; device plays audio.",
     maturity: "needs_phone",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["i18n"],
   },
@@ -1308,6 +1443,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Security for a device that can summon help.",
     how: "Pairing-session API + button confirm.",
     maturity: "needs_phone",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["security"],
   },
@@ -1319,6 +1455,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Dead pendant = silent SOS failure.",
     how: "Fuel gauge later; V0 USB presence proxies; product B31.",
     maturity: "later_gated",
+    teamPriority: "P1",
     actors: actors("both_ends"),
   },
   {
@@ -1329,6 +1466,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Reliable sensing underpins Rescue/Recall features.",
     how: "JH1 hub, QT cables, passives per BOM.",
     maturity: "v0_bench",
+    teamPriority: "P3",
     actors: actors("both_ends"),
   },
   {
@@ -1339,6 +1477,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Correct power architecture prevents field failures.",
     how: "B17 + JH2 segregated hub.",
     maturity: "v0_bench",
+    teamPriority: "P3",
     actors: actors("both_ends"),
   },
   {
@@ -1350,6 +1489,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Matches svaraa.ai commercial model families already see.",
     how: "Cloud entitlements; pendant degrades gracefully offline.",
     maturity: "needs_cloud",
+    teamPriority: "P2",
     actors: actors("both_ends"),
   },
   {
@@ -1360,6 +1500,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Elder data is sensitive family data.",
     how: "TLS + device identity; privacy latch as hardware complement.",
     maturity: "needs_cloud",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["privacy", "ethics"],
   },
@@ -1371,6 +1512,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Safe labs → safer wearables.",
     how: "B27/B28 on the bench before powering assemblies.",
     maturity: "v0_bench",
+    teamPriority: "P3",
     actors: actors("both_ends"),
   },
   {
@@ -1381,6 +1523,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Team can iterate Rescue UX before PCB spins.",
     how: "Wokwi Live tab + Lab authority honesty.",
     maturity: "v0_bench",
+    teamPriority: "P3",
     actors: actors("both_ends"),
   },
   {
@@ -1391,6 +1534,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Not every contact should resolve clinical incidents.",
     how: "RBAC on incidents in cloud.",
     maturity: "needs_cloud",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["family"],
   },
@@ -1403,6 +1547,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Wandering risk vs dignity; opt-in only.",
     how: "Phone/GNSS geofence → Recall/Respond check-in; consent required.",
     maturity: "needs_phone",
+    teamPriority: "P3",
     actors: actors("both_ends"),
     tags: ["ethics", "gnss"],
   },
@@ -1414,6 +1559,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Ward etiquette and roommate sleep.",
     how: "Profile flag from family app or voice.",
     maturity: "needs_phone",
+    teamPriority: "P2",
     actors: actors("both_ends"),
   },
   {
@@ -1424,6 +1570,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Couples ageing together are the default, not the edge case.",
     how: "Device_id isolation; shared care circle.",
     maturity: "needs_cloud",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     tags: ["family"],
   },
@@ -1435,6 +1582,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "First responders / neighbours need quick facts.",
     how: "Repository ICE fields → Respond/Recall read-out; SOS can attach.",
     maturity: "needs_cloud",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     tags: ["sos"],
   },
@@ -1447,6 +1595,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Activation is where products die for elders.",
     how: "Guided Respond/Recite/Rescue flow; family co-pilot on phone.",
     maturity: "needs_phone",
+    teamPriority: "P1",
     actors: actors("both_ends"),
   },
   {
@@ -1457,6 +1606,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Sandwich-generation caregivers also struggle with tiny UI.",
     how: "App design system; pendant stays screen-free.",
     maturity: "needs_cloud",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     tags: ["a11y", "family"],
   },
@@ -1469,6 +1619,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Monsoon and blackouts are real in target markets.",
     how: "Degraded feature matrix; honest voice status.",
     maturity: "product_path",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     tags: ["offline"],
   },
@@ -1481,6 +1632,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Trust and regulatory honesty for elder care.",
     how: "Product copy + Lab SIM honesty mirrored in Feature List maturity tags.",
     maturity: "v0_bench",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     tags: ["ethics"],
   },
@@ -1497,6 +1649,7 @@ const RAW_FEATURES: RawFeature[] = [
       "Real families: Amma has three kids abroad; a daughter cares for both parents plus an aunt.",
     how: "wearer_id ↔ membership ↔ guardian_id with roles, scopes, and per-link consent.",
     maturity: "needs_cloud",
+    teamPriority: "P1",
     actors: actors("both_ends", "care_circle"),
     subFeatures: [
       {
@@ -1539,6 +1692,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Night SOS should not blast every cousin equally.",
     how: "Incident fan-out walks ordered edges; first ACK wins across the circle.",
     maturity: "needs_cloud",
+    teamPriority: "P1",
     actors: actors("care_circle", "wearer"),
     subFeatures: [
       {
@@ -1574,6 +1728,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Wrong meds for the wrong parent is catastrophic.",
     how: "RBAC on reminder objects scoped by membership; device_id binding.",
     maturity: "needs_cloud",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     subFeatures: [
       {
@@ -1610,6 +1765,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Sandwich caregivers drown in noise; signal must be selectable.",
     how: "Subscription prefs on membership edges; aggregate jobs fan-in per guardian.",
     maturity: "needs_cloud",
+    teamPriority: "P2",
     actors: actors("guardian", "both_ends"),
     subFeatures: [
       {
@@ -1637,6 +1793,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Dignity: not every helper needs life-story access.",
     how: "Capability bits on membership: sos, remind, recall, repository, riddle, location.",
     maturity: "needs_cloud",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     subFeatures: [
       {
@@ -1670,6 +1827,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Culture is shared; taste is personal.",
     how: "Catalog assets (shared) + wearer library (private); guardians propose, wearer accepts.",
     maturity: "needs_cloud",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     subFeatures: [
       {
@@ -1697,6 +1855,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "M:N without name addressing creates wrong-person chaos.",
     how: "Intent resolution against membership directory; confirm before send.",
     maturity: "needs_cloud",
+    teamPriority: "P1",
     actors: actors("both_ends"),
     subFeatures: [
       {
@@ -1724,6 +1883,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Attention is scarce; sessions must bind to the right pendant.",
     how: "Session object carries wearer_id; BLE/audio routes to that device only.",
     maturity: "needs_cloud",
+    teamPriority: "P3",
     actors: actors("guardian", "wearer"),
     subFeatures: [
       {
@@ -1745,6 +1905,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "Kids travel; coverage must move without rebuilding the circle.",
     how: "Time-boxed role overlay on membership; auto-revert with notice.",
     maturity: "needs_cloud",
+    teamPriority: "P2",
     actors: actors("guardian", "care_circle"),
     subFeatures: [
       {
@@ -1765,6 +1926,7 @@ const RAW_FEATURES: RawFeature[] = [
     elderWhy: "One daughter paying for both parents must stay simple.",
     how: "Entitlements on wearer; guardian UI lists entitled elders only.",
     maturity: "needs_cloud",
+    teamPriority: "P2",
     actors: actors("both_ends"),
     subFeatures: [
       {
