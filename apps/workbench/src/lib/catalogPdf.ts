@@ -11,12 +11,14 @@ import {
   MATURITY_LABEL,
   PILLAR_META,
   PILLAR_ORDER,
-  PRIORITY_LABEL,
+  TEAM_PRIORITY_LABEL,
   compareFeaturePriority,
   featureActors,
   featureSvaraas,
   type FeatureItem,
 } from "../data/featureList";
+import { PRIORITY_LABEL, PRIORITY_ORDER } from "../data/featurePriority";
+import { HW_CAP } from "../data/hwCapabilities";
 import { featureMcuEquivalent } from "../data/mcuEquivalents";
 
 const MARGIN = 14;
@@ -167,7 +169,7 @@ function writeFeatures(s: DocState) {
   );
   para(
     s,
-    `${FEATURE_LIST.length} features and ${subCount} sub-features for elder care on svaraa.ai. Wearers ↔ caretakers/guardians are many-to-many. Within each Svaraa, features are ordered P1 Must have → P2 Need to have → P3 Good to have.`,
+    `${FEATURE_LIST.length} features and ${subCount} sub-features for elder care on svaraa.ai. Wearers ↔ caretakers/guardians are many-to-many. Each feature lists engineering priority (P0 must-have … P3 exploratory, or flagged not needed), team roadmap priority (P1 Must / P2 Need / P3 Nice), primary Svaraa, cross-links, actors, maturity, required pendant hardware, Pendant PCB parts and sub-features. Within each Svaraa, features are ordered by engineering priority, then team priority.`,
     9,
   );
 
@@ -177,12 +179,13 @@ function writeFeatures(s: DocState) {
       .sort(compareFeaturePriority);
     if (!feats.length) continue;
     const meta = PILLAR_META[pillar];
-    const p1 = feats.filter((f) => f.priority === "P1").length;
-    const p2 = feats.filter((f) => f.priority === "P2").length;
-    const p3 = feats.filter((f) => f.priority === "P3").length;
+    const counts = PRIORITY_ORDER.map((p) => [p, feats.filter((f) => f.priority === p).length] as const)
+      .filter(([, n]) => n)
+      .map(([p, n]) => `${p === "CUT" ? "Flagged" : p} ${n}`)
+      .join(" / ");
     subheading(
       s,
-      `${meta.num}  ${pillar} — ${meta.tagline}  (${feats.length}; P1 ${p1} / P2 ${p2} / P3 ${p3})`,
+      `${meta.num}  ${pillar} — ${meta.tagline}  (${feats.length}; ${counts})`,
     );
     for (const f of feats) {
       writeFeature(s, f);
@@ -195,7 +198,11 @@ function writeFeature(s: DocState, f: FeatureItem) {
   s.doc.setFont("helvetica", "bold");
   s.doc.setFontSize(10);
   s.doc.setTextColor(20, 40, 80);
-  s.doc.text(`${f.id}  ${f.name}`, MARGIN, s.y);
+  s.doc.text(
+    `[${f.priority === "CUT" ? "FLAG: NOT NEEDED" : f.priority}]  ${f.id}  ${f.name}`,
+    MARGIN,
+    s.y,
+  );
   s.y += 5;
 
   const svaraas = featureSvaraas(f)
@@ -213,7 +220,7 @@ function writeFeature(s: DocState, f: FeatureItem) {
   s.doc.setTextColor(110);
   const metaLine = wrap(
     s.doc,
-    `${PRIORITY_LABEL[f.priority]}  |  Svaraa: ${svaraas}  |  Actors: ${actors}  |  ${MATURITY_LABEL[f.maturity]}`,
+    `${PRIORITY_LABEL[f.priority]}  |  Team ${TEAM_PRIORITY_LABEL[f.teamPriority]}  |  Svaraa: ${svaraas}  |  Actors: ${actors}  |  ${MATURITY_LABEL[f.maturity]}`,
     8,
   );
   for (const line of metaLine) {
@@ -226,7 +233,16 @@ function writeFeature(s: DocState, f: FeatureItem) {
   labeled(s, "Summary", f.summary);
   labeled(s, "Why elders", f.elderWhy);
   labeled(s, "How", f.how);
-  labeled(s, "Hardware", f.hardware.join(", "));
+  labeled(s, PRIORITY_LABEL[f.priority], f.priorityWhy);
+  const hw = [
+    ...f.needs.map((c) => `${HW_CAP[c].label} (${HW_CAP[c].v0Parts.join("+")})`),
+    ...f.optionalNeeds.map((c) => `${HW_CAP[c].label} (optional)`),
+  ];
+  labeled(
+    s,
+    "Pendant hardware",
+    hw.length ? hw.join(", ") : "None on pendant — phone app / cloud only",
+  );
   const mcu = (f.mcuEquivalent || featureMcuEquivalent(f.id) || "")
     .replace(/^MCU:\s*/i, "")
     .trim();
@@ -244,8 +260,8 @@ function writeFeature(s: DocState, f: FeatureItem) {
       const who = sub.actors?.map((a) => ACTOR_LABEL[a]).join(" · ");
       labeled(
         s,
-        sub.id,
-        `${sub.name} — ${sub.summary}${who ? ` [${who}]` : ""}`,
+        `${sub.id}${sub.priority ? ` [${sub.priority}]` : ""}`,
+        `${sub.name} —${sub.summary}${who ? ` [${who}]` : ""}`,
         8,
       );
     }

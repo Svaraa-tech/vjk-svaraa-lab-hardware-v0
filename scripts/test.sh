@@ -12,6 +12,17 @@ c++ -std=c++17 -Wall -Wextra -Werror \
   -o "$ROOT/tests/host/svaraa_test_core"
 "$ROOT/tests/host/svaraa_test_core" | tee "$EV/host_core.txt"
 
+echo "== C++ pendant core (firmware/pendant) =="
+c++ -std=c++17 -Wall -Wextra -Werror \
+  "$ROOT/tests/host/test_pendant.cpp" "$ROOT/firmware/pendant/pendant.cpp" \
+  -o "$ROOT/tests/host/svaraa_test_pendant"
+"$ROOT/tests/host/svaraa_test_pendant" | tee "$EV/host_pendant.txt"
+
+echo "== Browser pendant scenarios (WebAssembly core + virtual phone + mock backend) =="
+node "$ROOT/tests/web/run_pendant_scenarios.mjs" | tee "$EV/pendant_scenarios.txt"
+node "$ROOT/tests/web/run_ble_vectors.mjs" --check | tee "$EV/ble_vectors.txt"
+node "$ROOT/tests/web/run_pendant_bridge.mjs" | tee "$EV/pendant_bridge.txt"
+
 echo "== C++ HAL mock ports =="
 c++ -std=c++17 -Wall -Wextra -Werror \
   "$ROOT/tests/host/test_hal_mock.cpp" \
