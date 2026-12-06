@@ -21,7 +21,9 @@ type Recognition = {
 type RecognitionCtor = new () => Recognition;
 
 // "Hey Svaraa" as browser recognisers tend to spell it.
-export const WAKE_RE = /\b(hey|hi|hay|he|a)\s*,?\s*(s[vw]?aa?raa?h?|sh?wara|svara|sarah?|swar|sura|saara|sora)\b/i;
+// Includes common mishearings with an Indian accent (Swara, Shwara, Ishwara, Zara, Sahara) and Hindi script.
+export const WAKE_RE =
+  /\b(?:hey|hi|hai|hay|he|a|ok|okay)\s*,?\s*(?:s[vw]?aa?raa?h?|i?sh?wa+ra+h?|eshwara|sw?era|sarah?|swar|sura|saara|sora|zaa?ra|sahara|sabra)\b|\bs[vw]araa?\b|(?:हे|है|हाय)\s*(?:स्वरा|स्वर|सरा|स्वारा)/i;
 
 function ctor(): RecognitionCtor | undefined {
   if (typeof window === 'undefined') return undefined;
@@ -32,6 +34,8 @@ function ctor(): RecognitionCtor | undefined {
 export class SpeechToText {
   lang = 'en-IN';
   onWake?: () => void;
+  /** What the recogniser heard while waiting for the wake word (shown so you can see why it did or didn't fire). */
+  onHeard?: (text: string) => void;
   onText?: (text: string, final: boolean) => void;
   onError?: (msg: string) => void;
   private rec?: Recognition;
@@ -99,6 +103,7 @@ export class SpeechToText {
         const r = e.results[i];
         const t = r[0].transcript;
         if (!this.inUtterance) {
+          if (this.wakeOn) this.onHeard?.(t.trim());
           const m = this.wakeOn ? WAKE_RE.exec(t) : null;
           // Interim and final results repeat the same phrase: one wake per 2.5 s.
           if (m && Date.now() - this.lastWake > 2500) {

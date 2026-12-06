@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { DEFAULT_BRIDGE_URL } from "../../pendant/bridge";
 import { MicInput } from "../../pendant/mic";
 import { CATALOG, trackBytes, type PendantSim, type SimSnapshot } from "../../pendant/sim";
-import { SpeechToText } from "../../pendant/speech";
+import { SpeechToText, WAKE_RE } from "../../pendant/speech";
 
 /** Audio from before the detection that the pendant sends first: covers the browser detector's latency. */
 const WAKE_PREROLL_MS = 1500;
@@ -87,6 +87,7 @@ export function VoicePanel({ sim, snap }: { sim: PendantSim; snap: SimSnapshot }
   const [wake, setWake] = useState(false);
   const [lang, setLang] = useState("en-IN");
   const [interim, setInterim] = useState("");
+  const [heardAsleep, setHeardAsleep] = useState("");
   const [level, setLevel] = useState(-90);
   const [err, setErr] = useState<string | null>(null);
   const sttOk = SpeechToText.supported();
@@ -113,6 +114,7 @@ export function VoicePanel({ sim, snap }: { sim: PendantSim; snap: SimSnapshot }
       s.onText = (t) => setInterim(t);
       // The browser hears the wake word ~1 s late, so the pendant sends 1.5 s of its buffer first.
       s.onWake = () => sim.wakeWord("browser speech recognition", WAKE_PREROLL_MS);
+      s.onHeard = (t) => setHeardAsleep(t);
       s.onError = (m) => setErr(m);
       stt.current = s;
     }
@@ -221,6 +223,15 @@ export function VoicePanel({ sim, snap }: { sim: PendantSim; snap: SimSnapshot }
           Stand-in detector: your browser’s speech recognition (sends audio to Google while on). On the pendant this is
           an always-on keyword chip; the firmware logic after the detection — pre-roll, streaming, follow-ups, sleep — is
           the real core.
+          <br />
+          Detector heard:{" "}
+          {heardAsleep ? (
+            <>
+              “{heardAsleep}” {WAKE_RE.test(heardAsleep) ? "✅ wake word" : "— not the wake word"}
+            </>
+          ) : (
+            "nothing yet (if this stays empty while you talk, Chrome isn't getting your voice: check the mic permission)"
+          )}
         </p>
       ) : null}
       {u ? (
