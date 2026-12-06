@@ -1,2 +1,6 @@
 jsonschema
 PyYAML
+# Tests that import the API app (services/api) and use FastAPI's TestClient.
+-r ../../services/api/requirements.txt
+httpx
+pytest

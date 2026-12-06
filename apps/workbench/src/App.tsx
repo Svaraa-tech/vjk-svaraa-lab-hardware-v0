@@ -4,12 +4,14 @@ import { DeviceSimulator } from "./components/DeviceSimulator";
 import { FeatureList } from "./components/FeatureList";
 import { HardwareParts } from "./components/HardwareParts";
 import { IntegrationGuide } from "./components/IntegrationGuide";
+import { PendantLab } from "./components/pendant/PendantLab";
 import { ProjectBoard } from "./components/ProjectBoard";
 import { ReferenceGallery } from "./components/ReferenceGallery";
 import { WokwiLiveEmbed } from "./components/WokwiLiveEmbed";
 import { applyTheme, readStoredTheme, toggleTheme, type Theme } from "./theme";
 
 type Tab =
+  | "pendant"
   | "board"
   | "simulator"
   | "gallery"
@@ -20,7 +22,7 @@ type Tab =
 
 export default function App() {
   const [theme, setTheme] = useState<Theme>("light");
-  const [tab, setTab] = useState<Tab>("board");
+  const [tab, setTab] = useState<Tab>("pendant");
   const [apiOk, setApiOk] = useState<boolean | null>(null);
   const [staticPages, setStaticPages] = useState(false);
   const [hardwareFocusId, setHardwareFocusId] = useState<string | null>(null);
@@ -125,6 +127,14 @@ export default function App() {
         <button
           type="button"
           className="tab"
+          aria-current={tab === "pendant" ? "page" : undefined}
+          onClick={() => goTab("pendant")}
+        >
+          Pendant (nRF5340)
+        </button>
+        <button
+          type="button"
+          className="tab"
           aria-current={tab === "board" ? "page" : undefined}
           onClick={() => goTab("board")}
         >
@@ -152,7 +162,7 @@ export default function App() {
           aria-current={tab === "wokwi" ? "page" : undefined}
           onClick={() => goTab("wokwi")}
         >
-          Wokwi Live
+          Wokwi Live (legacy ESP32)
         </button>
         <button
           type="button"
@@ -160,7 +170,7 @@ export default function App() {
           aria-current={tab === "simulator" ? "page" : undefined}
           onClick={() => goTab("simulator")}
         >
-          Device Simulator
+          Device Simulator (legacy)
         </button>
         <button
           type="button"
@@ -181,7 +191,9 @@ export default function App() {
       </nav>
 
       <div className="tab-body">
-        {tab === "board" ? (
+        {tab === "pendant" ? (
+          <PendantLab />
+        ) : tab === "board" ? (
           <ProjectBoard />
         ) : tab === "hardware" ? (
           <HardwareParts

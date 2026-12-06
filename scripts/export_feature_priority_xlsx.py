@@ -123,7 +123,7 @@ def _string_field(obj: str, field: str) -> str:
 
 
 def parse_features(text: str) -> list[dict]:
-    m = re.search(r"export const FEATURE_LIST[^=]*=\s*\[", text)
+    m = re.search(r"(?:const RAW_FEATURES|export const FEATURE_LIST)[^=]*=\s*\[", text)
     if not m:
         raise SystemExit("FEATURE_LIST not found")
     start = m.end()
@@ -141,7 +141,7 @@ def parse_features(text: str) -> list[dict]:
     for o in objs:
         mid = re.search(r'id:\s*"([^"]+)"', o)
         mp = re.search(r'pillar:\s*"([^"]+)"', o)
-        mpr = re.search(r'priority:\s*"(P[123])"', o)
+        mpr = re.search(r'(?:teamPriority|priority):\s*"(P[123])"', o)
         mn = re.search(r'name:\s*"([^"]+)"', o)
         mm = re.search(r'maturity:\s*"([^"]+)"', o)
         mh = re.search(r"hardware:\s*\[([^\]]*)\]", o)
