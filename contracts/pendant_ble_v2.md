@@ -63,8 +63,22 @@ zero; every frame carries its own state, so a lost frame does not corrupt the ne
 `wake_word` is a firmware input: it behaves like a tap-to-talk (or barges in on a reply, or stops a bhajan first) and is
 ignored during an SOS / fall check or with the privacy switch on. The detector itself is a **hardware decision** (always-on
 mic + keyword model on the nRF5340, a dedicated low-power detector chip, or none); it costs standby battery and needs
-"Hey Svaraa" recordings from elderly speakers to train. The browser simulator offers a button (detector fired) and an
-experimental stand-in using the browser's speech recognition.
+"Hey Svaraa" recordings from elderly speakers to train. The browser simulator offers a button (detector fired) and a
+stand-in using the browser's speech recognition (which sends audio to Google while on; the pendant sends nothing).
+
+Always-on listening and the hands-free session (firmware, no new bytes on the air):
+
+- **Mic closed (sleeping)**: frames go only into a rolling **2.5 s buffer**, overwritten continuously, and into a
+  room-noise tracker. Nothing is encoded or sent. The privacy switch wipes the buffer.
+- **Wake word**: `wake_word(now, preroll_ms)` opens the mic (WAKE_DETECTED), then sends the last `preroll_ms` of the
+  buffer first on AUDIO_TX (the detector hears the phrase late; the simulator uses 1.5 s), then live frames. The
+  request ends as usual (1.2 s of quiet → UTTERANCE_END). The pre-roll may include the end of "Hey Svaraa"; the
+  backend should ignore it.
+- **Follow-ups**: a wake word opens a hands-free session. After each request (and after the reply, at PLAYBACK_END)
+  the mic stays closed but watches for speech; 200 ms of voice re-opens it with **no wake word**, sending WAKE_DETECTED
+  and 0.5 s of pre-roll. 600 ms after a reply is ignored (speaker tail). The session ends after `follow_up_ms`
+  (default **8 s**) without speech, a cancelled or empty request, a bhajan starting, SOS, privacy, or link loss. Then
+  only "Hey Svaraa" (or a tap) opens the mic. Tap-to-talk does not open a session.
 
 ## 3. Framing for EVENT and COMMAND
 
@@ -167,11 +181,11 @@ CBOR map `{1: code, 2: body (text keys), 3: signature}`. Key 3 and frame kind 2 
 |---|---|---|---|
 | 1 | `time.sync` | no | `utc_ms` — send on every connect; reminders cannot fire without it |
 | 2 | `event.receipt` | no¹ | `ids: [bstr16…]`, `level: "server"` — only after the backend stored them |
-| 3 | `sos.update` | **yes** | `incident_id`, `phase` (`server_accepted`/`human_ack`/`resolved`), `revision`, `by` (e.g. "Anu (daughter)") |
+| 3 | `sos.update` | **yes**² | `incident_id`, `phase` (`server_accepted`/`human_ack`/`resolved`), `revision`, `by` (e.g. "Anu (daughter)") |
 | 4 | `reminder.schedule` | no¹ | `version`, `items: [{reminder_id, due_at (ms), text, repeat_until_confirmed, clip_id}]` — **48 h** from `GET …/reminders/schedule` |
 | 5 | `recite.play` | no | `track_id`, `title` — the track must be on flash (else the pendant says so) |
 | 6 | `recite.stop` | no | — |
-| 7 | `settings` | no¹ | `volume_max` (0–100). (The track list now comes from the flash inventory, §6.) |
+| 7 | `settings` | no¹ | `volume_max` (0–100); `follow_up_ms` (hands-free window after a wake-word request: 0 = off, else 3000–20000, default 8000, §2.2). (The track list now comes from the flash inventory, §6.) |
 | 8 | `find_pendant` | no | — (10 s light + tone) |
 | 9 | `drill.start` | **yes** | `drill_id` |
 | 10 | `voice.sos` | no | — (the phone heard "help me") |
@@ -185,6 +199,8 @@ CBOR map `{1: code, 2: body (text keys), 3: signature}`. Key 3 and frame kind 2 
 | 18 | `content.list` | no | — (pendant answers with the inventory reply) |
 
 ¹ Should become signed on hardware: they change what the pendant does without the wearer.
+
+² **V0 decision (2026-12-06):** the backend does not sign yet, so the firmware accepts `sos.update` unsigned (frame kind 4) from the linked phone (`kAcceptUnsignedSosUpdate` in `firmware/pendant/pendant.cpp`). It still requires the current incident, a higher revision and no step back. `power.off` and `drill.start` stay signed-only. Turn it off once the backend signs.
 
 **Signatures.** Safety and power state changes (`sos.update`, `drill.start`, `power.off`) are accepted only when signed
 by the **backend** with Ed25519 (`contracts/authenticated_relay.yaml`). The phone only relays them, so it cannot fake an

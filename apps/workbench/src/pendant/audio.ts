@@ -183,6 +183,27 @@ export class PendantAudio {
     src.start();
   }
 
+  private streamAt = 0;
+
+  /**
+   * Plays streamed 16 kHz mono PCM (reply frames from the phone) as it arrives: each piece starts where the previous
+   * one ends. After a gap (the first frame, or the radio fell behind) it starts 150 ms from now, so small delays on
+   * the radio do not cut the reply.
+   */
+  queuePcm(pcm: Int16Array, rate = 16000) {
+    const ctx = this.audio();
+    if (!ctx || !pcm.length) return;
+    const buf = ctx.createBuffer(1, pcm.length, rate);
+    const ch = buf.getChannelData(0);
+    for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768;
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(ctx.destination);
+    if (this.streamAt < ctx.currentTime) this.streamAt = ctx.currentTime + 0.15;
+    src.start(this.streamAt);
+    this.streamAt += buf.duration;
+  }
+
   dispose() {
     this.stopSpeech();
     this.stop();

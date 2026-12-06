@@ -510,9 +510,10 @@ export class PendantSim {
     this.drain();
   }
   /** The on-device "Hey Svaraa" detector fired (button in the UI, or the browser stand-in). */
-  wakeWord(source = 'simulated detector') {
+  /** `prerollMs`: how much buffered audio from before the detection the pendant sends first (detector latency). */
+  wakeWord(source = 'simulated detector', prerollMs = 0) {
     this.log({ who: 'note', title: `🗣️ “Hey Svaraa” (${source})` });
-    this.core.wakeWord(this.now);
+    this.core.wakeWord(this.now, prerollMs);
     this.drain();
     this.touch();
   }
@@ -765,22 +766,18 @@ export class PendantSim {
 
   /** Reply audio from the backend (relayed by the phone): ADPCM frames, played on this computer's speaker. */
   private queueRxAudio(data: Uint8Array) {
-    this.rxPcm.push(decodeAdpcmFrame(data.subarray(2)));
+    const pcm = decodeAdpcmFrame(data.subarray(2));
+    this.rxPcm.push(pcm);
+    // Played as it arrives, right after the previous frame, so a pause on the radio never splits the reply.
+    this.audio.queuePcm(pcm);
     window.clearTimeout(this.rxTimer);
     this.rxTimer = window.setTimeout(() => this.flushRxAudio(), 400);
   }
 
+  /** The reply ended (PLAYBACK_END, or 400 ms with no frame). Its audio already played as it arrived. */
   private flushRxAudio() {
     window.clearTimeout(this.rxTimer);
-    if (!this.rxPcm.length) return;
-    const pcm = new Int16Array(this.rxPcm.reduce((n, p) => n + p.length, 0));
-    let o = 0;
-    for (const p of this.rxPcm) {
-      pcm.set(p, o);
-      o += p.length;
-    }
     this.rxPcm = [];
-    this.audio.playPcm(pcm);
   }
 
   // ================================================================ pendant outputs

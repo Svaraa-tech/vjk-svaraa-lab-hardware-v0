@@ -240,7 +240,7 @@ int main() {
     for (auto& b : ph.received) if (decode(b).kind == static_cast<int>(Kind::SosCreated)) sos = decode(b);
     CHECK(sos.ok && sos.incident.size() == 16);
     CHECK(sos.payload_text_keys.find("trigger") != std::string::npos);
-    // Unsigned update must be ignored; signed one applies.
+    // V0: an unsigned update from the linked phone applies (the backend does not sign yet).
     cbor::Writer u;
     u.map(4);
     u.key("incident_id"); u.bytes(sos.incident.data(), 16);
@@ -248,8 +248,19 @@ int main() {
     u.key("revision"); u.uint(1);
     u.key("by"); u.text("");
     ph.command(Cmd::SosUpdate, u, false);
-    CHECK(p.sos().state().phase == Phase::Pending);
+    CHECK(p.sos().state().phase == Phase::ServerAccepted);
+    // The same revision again (signed or not) is stale: ignored.
     ph.command(Cmd::SosUpdate, u, true);
+    CHECK(p.sos().state().phase == Phase::ServerAccepted);
+    // Another incident's update never applies.
+    cbor::Writer other;
+    other.map(4);
+    const uint8_t wrong[16] = {1};
+    other.key("incident_id"); other.bytes(wrong, 16);
+    other.key("phase"); other.text("resolved");
+    other.key("revision"); other.uint(9);
+    other.key("by"); other.text("");
+    ph.command(Cmd::SosUpdate, other, false);
     CHECK(p.sos().state().phase == Phase::ServerAccepted);
     cbor::Writer a;
     a.map(4);
@@ -664,6 +675,70 @@ int main() {
     p.wake_word(ph.now); ph.pump();
     CHECK(std::string(p.voice_state()) == "listening");
     CHECK(state(p, ph.now).find("\"playing\":null") != std::string::npos);
+  }
+
+  // 23. Hands-free: the closed mic only keeps a rolling 2.5 s buffer (nothing sent); "Hey Svaraa" sends the
+  //     pre-roll then streams; after the reply, speech re-opens the mic without the wake word until 8 s of quiet.
+  {
+    Pendant p(23, "svp-test");
+    p.boot(0, false);
+    Phone ph{p};
+    ph.connect();
+    auto wakes = [&] { int c = 0; for (auto& k : ph.control) if (k[0] == WakeDetected) ++c; return c; };
+    auto ends = [&] { int c = 0; for (auto& k : ph.control) if (k[0] == UtteranceEnd) ++c; return c; };
+    ph.control.clear();
+    mic(ph, 3000, 30);    // room noise, mic closed
+    mic(ph, 800, 9000);   // "hey svaraa, play…" while the detector is still deciding
+    CHECK(ph.audio_tx.empty() && wakes() == 0);                                   // nothing left the pendant
+    CHECK(state(p, ph.now).find("\"preroll_ms\":2500") != std::string::npos);      // capped: older audio dropped
+    p.wake_word(ph.now, 1000);
+    ph.pump();
+    CHECK(wakes() == 1 && ph.audio_tx.size() == 50);                              // 1 s of pre-roll sent first
+    CHECK(((ph.audio_tx[0][0] << 8) | ph.audio_tx[0][1]) == 0);
+    CHECK(state(p, ph.now).find("\"session\":true") != std::string::npos);
+    mic(ph, 1400, 30);                                                            // pause -> end of request
+    CHECK(ends() == 1 && std::string(p.voice_state()) == "idle");
+
+    // Reply from the backend (via the phone): the mic stays shut while the pendant speaks.
+    const uint8_t rx[3] = {0, 0, 0x11};
+    p.ble_write(AudioRx, rx, sizeof rx, ph.now);
+    mic(ph, 600, 9000);
+    CHECK(wakes() == 1 && std::string(p.voice_state()) == "speaking");
+    const uint8_t pe = PlaybackEnd;
+    p.ble_write(Control, &pe, 1, ph.now);
+    ph.pump();
+
+    // Scattered noise in the follow-up window does not add up to speech.
+    for (int i = 0; i < 60; ++i) mic(ph, 20, i % 3 == 0 ? 9000 : 30);
+    CHECK(wakes() == 1);
+    // Real speech: re-opens without the wake word, with its onset included.
+    const size_t before = ph.audio_tx.size();
+    mic(ph, 700, 9000);
+    CHECK(wakes() == 2 && std::string(p.voice_state()) == "listening");
+    CHECK(ph.audio_tx.size() - before >= 25);                                     // onset pre-roll + live frames
+    mic(ph, 1400, 30);
+    CHECK(ends() == 2);
+
+    // 8 s of quiet: back to wake-word-only. Speaking then sends nothing.
+    mic(ph, 8500, 30);
+    CHECK(state(p, ph.now).find("\"session\":false") != std::string::npos);
+    const size_t sent = ph.audio_tx.size();
+    mic(ph, 1000, 9000);
+    CHECK(wakes() == 2 && ph.audio_tx.size() == sent);
+
+    // follow_up_ms = 0: one request per wake word.
+    cbor::Writer s; s.map(1); s.key("follow_up_ms"); s.uint(0);
+    ph.command(Cmd::Settings, s);
+    p.wake_word(ph.now, 0); ph.pump();
+    mic(ph, 600, 9000); mic(ph, 1400, 30);
+    CHECK(wakes() == 3 && ends() == 3);
+    mic(ph, 1000, 9000);
+    CHECK(wakes() == 3);
+
+    // Privacy switch: the buffer is wiped and nothing is kept while it is on.
+    p.privacy(true, ph.now);
+    mic(ph, 500, 9000);
+    CHECK(state(p, ph.now).find("\"preroll_ms\":0") != std::string::npos);
   }
 
   std::printf("%s: %d pendant-core checks, %d failed; software only, no hardware tested\n",

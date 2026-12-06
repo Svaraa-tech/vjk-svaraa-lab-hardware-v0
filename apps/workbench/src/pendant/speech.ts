@@ -42,6 +42,7 @@ export class SpeechToText {
   private interim = '';
   private carry = '';
   private wantRun = false;
+  private lastWake = 0;
 
   static supported(): boolean {
     return !!ctor();
@@ -99,7 +100,9 @@ export class SpeechToText {
         const t = r[0].transcript;
         if (!this.inUtterance) {
           const m = this.wakeOn ? WAKE_RE.exec(t) : null;
-          if (m) {
+          // Interim and final results repeat the same phrase: one wake per 2.5 s.
+          if (m && Date.now() - this.lastWake > 2500) {
+            this.lastWake = Date.now();
             // Words after "hey svaraa" in the same breath belong to the request.
             this.carry = t.slice(m.index + m[0].length).trim();
             this.onWake?.();

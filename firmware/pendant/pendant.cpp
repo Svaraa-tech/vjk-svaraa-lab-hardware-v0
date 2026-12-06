@@ -1,5 +1,6 @@
 #include "pendant.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <utility>
@@ -17,6 +18,9 @@ constexpr uint8_t kReminderMaxAttempts = 3;
 constexpr uint64_t kListenTimeoutMs = 10'000;     // hard cap on one spoken request
 constexpr uint64_t kNoteMaxMs = 30'000;           // offline voice note
 constexpr uint64_t kResendMs = 20'000;
+// V0: accept sos.update without the backend's signature (it does not sign yet). power.off and drill.start stay
+// signed-only. Set false once the backend signs (contracts/authenticated_relay.yaml).
+constexpr bool kAcceptUnsignedSosUpdate = true;
 constexpr uint64_t kHeartbeatMs = 15 * 60'000;
 constexpr uint64_t kRestHeartbeatMs = 60 * 60'000;
 constexpr uint64_t kBuzzerMs = 30'000;
@@ -26,7 +30,12 @@ constexpr float kLowBatteryPct = 10.f;            // "battery low" + red status 
 constexpr float kEmptyBatteryPct = 3.f;           // tell the family, then switch off cleanly
 constexpr uint64_t kRestAfterMs = 30 * 60'000;    // no movement for 30 min -> resting (low power)
 constexpr float kMotionMg = 80.f;                 // movement that counts as "picked up / moving"
-constexpr uint64_t kPowerOffDelayMs = 4000;       // time to say goodbye and send device.power_off
+constexpr uint64_t kPowerOffDelayMs = 4000;
+constexpr uint32_t kFrame = static_cast<uint32_t>(audio::kFrameMs);  // 20 ms mic frames
+constexpr uint32_t kPreRollMs = 2500;              // rolling mic buffer while the mic is closed (never sent on its own)
+constexpr uint32_t kOnsetPreRollMs = 500;          // hands-free follow-up: audio from just before the speech onset
+constexpr uint32_t kOnsetMs = 200;                 // follow-up: this much (mostly unbroken) voice counts as speech
+constexpr uint64_t kEchoGuardMs = 600;             // after a reply or utterance, ignore the speaker's tail       // time to say goodbye and send device.power_off
 constexpr size_t kUploadPacketsPerTick = 6;       // ≈ 50 KB/s at MTU 185 with 20 ms ticks
 constexpr uint32_t kNoteBytesPerSec = 8200;       // IMA ADPCM 16 kHz (Opus 16 kbit/s would be 2000)
 
@@ -181,6 +190,7 @@ void Pendant::privacy(bool on, uint64_t now) {
   privacy_ = on;
   if (power_ == Power::Off) return;  // the switch is physical; the state is read again at power-on
   // The switch cuts the microphone: whatever was being captured stops now and is not sent or kept.
+  if (on) { preroll_.clear(); ambient_.reset(); end_session("privacy switch"); }
   if (on && voice_ == Voice::Listening) end_utterance("privacy switch", now, true);
   if (on && voice_ == Voice::Recording) finish_note(false, now);
   say(on ? "privacy_on" : "privacy_off", on ? "Microphone is off." : "Microphone is on.");
@@ -247,6 +257,7 @@ void Pendant::link(bool connected, uint64_t now) {
     link_ready_ = false;
     mtu_ = 23;
     if (voice_ == Voice::Listening || voice_ == Voice::Speaking) cancel_voice(now);
+    end_session("phone disconnected");
     for (auto& it : outbox_) it.sent = false;  // resend everything unconfirmed on the next link
     downloads_.clear();                         // the phone restarts (or resumes) transfers after reconnecting
     uploads_.clear();
@@ -284,8 +295,21 @@ void Pendant::ble_write(uint8_t channel, const uint8_t* p, size_t n, uint64_t no
 
 void Pendant::audio(const int16_t* pcm, size_t n, uint64_t now) {
   if (power_ == Power::Off || privacy_) return;  // privacy: the mic is unpowered, nothing is captured
+  if (voice_ == Voice::Idle) {
+    // Always-on listening: keep only the last 2.5 s (older audio is overwritten). Nothing is encoded or sent.
+    ambient_.frame(pcm, n);  // room noise level, so detectors do not mistake the first loud frame for silence
+    preroll_.emplace_back(pcm, pcm + n);
+    while (preroll_.size() > kPreRollMs / kFrame) preroll_.pop_front();
+    follow_up_listen(pcm, n, now);
+    return;
+  }
   if (voice_ != Voice::Listening && voice_ != Voice::Recording) return;
   if (now < mic_open_at_) return;                // a prompt is still playing (half duplex: no echo capture)
+  capture(pcm, n, now);
+}
+
+/** One open-mic frame: encode, send on AUDIO_TX (or store in an offline note), run end-of-speech detection. */
+void Pendant::capture(const int16_t* pcm, size_t n, uint64_t now) {
   if (voice_ == Voice::Recording && !beeped_) { beeped_ = true; effects_.push_back({"tone", "beep", ""}); }
   audio_seen_ = true;
   const auto frame = enc_.encode(pcm, n);
@@ -319,7 +343,7 @@ void Pendant::audio(const int16_t* pcm, size_t n, uint64_t now) {
   }
 }
 
-void Pendant::wake_word(uint64_t now) {
+void Pendant::wake_word(uint64_t now, uint32_t preroll_ms) {
   if (power_ == Power::Off) return;
   if (privacy_) { log("wake word: ignored, microphone switched off"); return; }
   if (power_ == Power::Resting) wake_from_rest("wake word", now);
@@ -332,10 +356,65 @@ void Pendant::wake_word(uint64_t now) {
     effects_.push_back({"stop_speech", "", ""});
   }
   for (const auto& r : reminders_) {
-    if (r.st == Reminder::St::Ringing) { open_mic(now, 0, "wake word during reminder"); return; }
+    if (r.st == Reminder::St::Ringing) {
+      open_mic(now, 0, "wake word during reminder");
+      replay_preroll(preroll_ms, now);
+      return;
+    }
   }
   if (playing_) stop_recite("wake_word", now);
   talk(now);
+  if (voice_ != Voice::Listening) { preroll_.clear(); return; }  // privacy prompt or offline note instead
+  if (follow_up_ms_ && !session_) {
+    session_ = true;
+    log("hands-free session: follow-ups need no wake word until " + std::to_string(follow_up_ms_ / 1000) +
+        " s pass without speech");
+  }
+  replay_preroll(preroll_ms, now);
+}
+
+/** Sends the last `ms` of buffered audio through the open mic (detector latency), then empties the buffer. */
+void Pendant::replay_preroll(uint32_t ms, uint64_t now) {
+  std::deque<std::vector<int16_t>> frames;
+  frames.swap(preroll_);
+  if (!ms || frames.empty() || voice_ != Voice::Listening || now < mic_open_at_) return;
+  const size_t want = std::min(frames.size(), static_cast<size_t>(ms / kFrame));
+  size_t sent = 0;
+  for (size_t i = frames.size() - want; i < frames.size() && voice_ == Voice::Listening; ++i, ++sent) {
+    capture(frames[i].data(), frames[i].size(), now);
+  }
+  log("pre-roll: " + std::to_string(sent * kFrame) + " ms of audio from before the trigger sent first");
+}
+
+/** Hands-free window after a wake-word request: speech re-opens the mic without the wake word. */
+void Pendant::follow_up_listen(const int16_t* pcm, size_t n, uint64_t now) {
+  if (!session_) return;
+  if (!linked()) { end_session("phone disconnected"); return; }
+  if (playing_) { end_session("bhajan playing"); return; }
+  if (sos_busy()) { end_session("SOS / fall check"); return; }
+  if (power_ != Power::Active) { end_session("pendant resting / switching off"); return; }
+  if (now < quiet_until_) return;
+  onset_.frame(pcm, n);
+  // Mostly unbroken voice: grows on voiced frames, shrinks on quiet ones, so scattered noise never adds up.
+  onset_run_ms_ = onset_.voiced() ? onset_run_ms_ + kFrame : (onset_run_ms_ > kFrame ? onset_run_ms_ - kFrame : 0);
+  if (onset_run_ms_ < kOnsetMs) return;
+  open_mic(now, 0, "hands-free follow-up (no wake word needed)");
+  replay_preroll(kOnsetPreRollMs, now);
+}
+
+void Pendant::arm_follow_up(uint64_t now) {
+  if (!session_) return;
+  session_until_ = now + follow_up_ms_;
+  quiet_until_ = now + kEchoGuardMs;
+  onset_.reset();
+  if (ambient_.value() > 0) onset_.seed(ambient_.value());
+  onset_run_ms_ = 0;
+}
+
+void Pendant::end_session(const char* why) {
+  if (!session_) return;
+  session_ = false;
+  log(std::string("hands-free session over (") + why + "): listening for \"Hey Svaraa\" only");
 }
 
 void Pendant::open_mic(uint64_t now, uint64_t delay_ms, const char* why) {
@@ -344,6 +423,7 @@ void Pendant::open_mic(uint64_t now, uint64_t delay_ms, const char* why) {
   mic_open_at_ = now + delay_ms;
   enc_.reset();
   vad_.reset();
+  if (ambient_.value() > 0) vad_.seed(ambient_.value());
   utt_frames_ = 0;
   audio_seen_ = false;
   send_control({WakeDetected});
@@ -356,9 +436,13 @@ void Pendant::end_utterance(const char* why, uint64_t now, bool cancelled) {
   const uint16_t f = cancelled ? 0 : utt_frames_;
   send_control({UtteranceEnd, static_cast<uint8_t>(f >> 8), static_cast<uint8_t>(f)});
   voice_ = Voice::Idle;
+  if (session_) {
+    if (cancelled) end_session("request cancelled");
+    else if (audio_seen_ && !vad_.heard_speech()) end_session("nothing heard");
+    else arm_follow_up(now);
+  }
   log(std::string("utterance end: ") + why + " (" + std::to_string(utt_frames_) + " audio frames, " +
       std::to_string(utt_frames_ * 20) + " ms)");
-  (void)now;
 }
 
 void Pendant::cancel_voice(uint64_t now) {
@@ -574,6 +658,9 @@ void Pendant::tick(uint64_t now) {
   }
 
   if (voice_ == Voice::Listening && now - voice_started_ > kListenTimeoutMs) end_utterance("10 s limit", now);
+  if (session_ && voice_ == Voice::Idle && now >= session_until_) {
+    end_session((std::to_string(follow_up_ms_ / 1000) + " s without speech").c_str());
+  }
   if (voice_ == Voice::Recording && now - voice_started_ > kNoteMaxMs + 4000) finish_note(true, now);
 
   // Resting: nobody has moved the pendant for 30 min (on a table, or a very still sleeper). Fall
@@ -867,7 +954,7 @@ void Pendant::on_control(const uint8_t* p, size_t n, uint64_t now) {
       break;
     case HelloAck: log("HELLO_ACK"); break;
     case PlaybackEnd:
-      if (voice_ == Voice::Speaking) voice_ = Voice::Idle;
+      if (voice_ == Voice::Speaking) { voice_ = Voice::Idle; arm_follow_up(now); }
       log("PLAYBACK_END");
       break;
     case OpError: log("phone error: " + std::string(reinterpret_cast<const char*>(p + 1), n - 1)); break;
@@ -910,6 +997,7 @@ void Pendant::on_command(const ble::Reassembler::Message& m, uint64_t now) {
   Uuid u{};
   bool have_uuid = false;
   uint64_t num = 0, revision = 0, due = 0, tid = 0, size = 0, duration = 0;
+  int64_t follow_up = -1;
   std::array<uint8_t, 32> sha{};
   bool have_sha = false;
   std::vector<Reminder> items;
@@ -918,6 +1006,7 @@ void Pendant::on_command(const ble::Reassembler::Message& m, uint64_t now) {
   for (size_t i = 0; i < fields && b.ok; ++i) {
     const std::string key = b.text();
     if (key == "utc_ms" || key == "volume_max") num = b.uint();
+    else if (key == "follow_up_ms") follow_up = static_cast<int64_t>(b.uint());
     else if (key == "revision") revision = b.uint();
     else if (key == "due_at") due = b.uint();
     else if (key == "by") by = b.text();
@@ -985,10 +1074,12 @@ void Pendant::on_command(const ble::Reassembler::Message& m, uint64_t now) {
                 : phase == "human_ack"     ? Phase::HumanAck
                 : phase == "resolved"      ? Phase::Resolved
                                            : Phase::Ready;
+      // V0 decision (2026-12-06): the backend does not sign yet, so sos.update from the linked phone is accepted
+      // signed or not. The reducer still requires the current incident, a higher revision and no going back.
       const uint32_t a = core_.update(id(uuid_str(u).c_str()), core_.state().mode, p,
-                                      static_cast<uint32_t>(revision), verified);
+                                      static_cast<uint32_t>(revision), kAcceptUnsignedSosUpdate || verified);
       if (!(a & Feedback)) {
-        log(std::string("sos.update ignored (") + (verified ? "stale, wrong incident or regression" : "not signed") + ")");
+        log("sos.update ignored (stale, wrong incident or regression)");
         break;
       }
       log("sos.update -> " + phase + " rev " + std::to_string(revision));
@@ -1022,6 +1113,12 @@ void Pendant::on_command(const ble::Reassembler::Message& m, uint64_t now) {
     case Cmd::Settings:
       if (num) volume_max_ = static_cast<uint8_t>(num > 100 ? 100 : num);
       log("settings: max volume " + std::to_string(volume_max_));
+      if (follow_up >= 0) {
+        // 0 turns hands-free follow-ups off; otherwise 3–20 s.
+        follow_up_ms_ = follow_up == 0 ? 0 : static_cast<uint32_t>(follow_up < 3000 ? 3000 : follow_up > 20000 ? 20000 : follow_up);
+        if (!follow_up_ms_) end_session("turned off in settings");
+        log("settings: hands-free follow-up " + std::to_string(follow_up_ms_) + " ms");
+      }
       break;
     case Cmd::ContentBegin: {
       const uint16_t t = static_cast<uint16_t>(tid);
@@ -1519,7 +1616,11 @@ std::string Pendant::state_json(uint64_t now) const {
   o += ",\"mic\":{\"open\":"; o += (voice_ == Voice::Listening || voice_ == Voice::Recording) && now >= mic_open_at_ && !privacy_ ? "true" : "false";
   o += ",\"frames\":" + std::to_string(utt_frames_);
   const float lvl = vad_.level();
-  o += ",\"level_db\":" + std::to_string(lvl > 1.f ? 10.0 * std::log10(lvl / (32768.0 * 32768.0)) : -90.0) + "}";
+  o += ",\"level_db\":" + std::to_string(lvl > 1.f ? 10.0 * std::log10(lvl / (32768.0 * 32768.0)) : -90.0);
+  o += ",\"preroll_ms\":" + std::to_string(preroll_.size() * kFrame);
+  o += ",\"hands_free\":{\"session\":"; o += session_ ? "true" : "false";
+  o += ",\"ms_left\":" + std::to_string(session_ && voice_ == Voice::Idle && session_until_ > now ? session_until_ - now : 0);
+  o += ",\"follow_up_ms\":" + std::to_string(follow_up_ms_) + "}}";
   // Flash: partitions and items (sizes rounded to 4 KB sectors).
   uint32_t ob = 0;
   for (const auto& it : outbox_) ob += static_cast<uint32_t>(it.cbor.size());

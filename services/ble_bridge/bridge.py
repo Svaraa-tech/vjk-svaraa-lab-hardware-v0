@@ -30,8 +30,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import functools
 import json
 import logging
+import operator
 import platform
 import re
 import sys
@@ -154,16 +156,15 @@ class Bridge:
         write = perm_enum.write_encryption_required if self.pair else perm_enum.writeable
         await self.server.add_new_service(SERVICE_UUID)
         for ch, names in GATT:
-            props = 0
-            for n in names:
-                props |= getattr(prop_enum, n)
-            perms = 0
+            # Combine flags with each other, never with a plain 0: newer bless makes them Flag (not IntFlag) enums.
+            props = functools.reduce(operator.or_, (getattr(prop_enum, n) for n in names))
+            wanted = []
             if "read" in names:
-                perms |= read
+                wanted.append(read)
             if {"write", "write_without_response"} & set(names):
-                perms |= write
-            if not perms:
-                perms = read  # notify/indicate-only characteristics still need a permission on some stacks
+                wanted.append(write)
+            # notify/indicate-only characteristics still need a permission on some stacks
+            perms = functools.reduce(operator.or_, wanted) if wanted else read
             await self.server.add_new_characteristic(SERVICE_UUID, char_uuid(ch), props, None, perms)
 
     def _on_read(self, characteristic: Any, **_: Any) -> bytearray:

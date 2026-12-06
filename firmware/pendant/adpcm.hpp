@@ -101,7 +101,7 @@ class VoiceActivity {
 
   enum class Result : uint8_t { Continue, Ended, NothingHeard };
 
-  void reset() { floor_ = 0; speech_ms_ = silence_ms_ = elapsed_ms_ = 0; level_ = 0; }
+  void reset() { floor_ = 0; speech_ms_ = silence_ms_ = elapsed_ms_ = 0; level_ = 0; voiced_ = false; }
 
   Result frame(const int16_t* pcm, size_t n) {
     double sum = 0;
@@ -113,6 +113,7 @@ class VoiceActivity {
     floor_ = rms < floor_ ? floor_ * 0.8f + rms * 0.2f : floor_ * 0.995f + rms * 0.005f;
     const float threshold = floor_ * 6.f > kMinEnergy ? floor_ * 6.f : kMinEnergy;  // ≈ +8 dB over the floor
     const bool voiced = rms > threshold;
+    voiced_ = voiced;
     elapsed_ms_ += kFrameMs;
     if (voiced) { speech_ms_ += kFrameMs; silence_ms_ = 0; }
     else silence_ms_ += kFrameMs;
@@ -122,12 +123,38 @@ class VoiceActivity {
   }
 
   bool heard_speech() const { return speech_ms_ >= kMinSpeechMs; }
+  bool voiced() const { return voiced_; }  // the last frame was above the noise floor
+  float floor() const { return floor_; }
+  /** Start from a known room noise level (the always-on mic measured it) instead of the first frame. */
+  void seed(float floor) { floor_ = floor; }
   float level() const { return level_; }
 
  private:
   static constexpr float kMinEnergy = 250.f * 250.f;  // ≈ −42 dBFS: below this it is silence
   float floor_ = 0, level_ = 0;
+  bool voiced_ = false;
   uint32_t speech_ms_ = 0, silence_ms_ = 0, elapsed_ms_ = 0;
+};
+
+/**
+ * Room noise level from the always-on microphone (mean square). Falls quickly with quiet frames and rises very
+ * slowly with loud ones (about 2.5 % per second of speech), so talking before a wake word does not register as
+ * noise, while a TV left on is learned over tens of seconds. Seeds the end-of-speech and onset detectors.
+ */
+class NoiseFloor {
+ public:
+  void reset() { floor_ = 0; }
+  void frame(const int16_t* pcm, size_t n) {
+    double sum = 0;
+    for (size_t i = 0; i < n; ++i) sum += static_cast<double>(pcm[i]) * pcm[i];
+    const float ms = n ? static_cast<float>(sum / static_cast<double>(n)) : 0.f;
+    if (floor_ == 0) floor_ = ms;
+    floor_ = ms < floor_ ? floor_ * 0.8f + ms * 0.2f : floor_ * 0.9995f + ms * 0.0005f;
+  }
+  float value() const { return floor_; }
+
+ private:
+  float floor_ = 0;
 };
 
 }  // namespace svaraa::audio

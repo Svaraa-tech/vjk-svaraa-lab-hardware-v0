@@ -7,6 +7,7 @@
 // Wire formats: contracts/pendant_ble_v2.md and contracts/device_event.schema.json (v1.1).
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -100,10 +101,15 @@ class Pendant {
   void battery(float percent, bool charging, uint64_t now);
   void link(bool connected, uint64_t now);
   void ble_write(uint8_t channel, const uint8_t* p, size_t n, uint64_t now);
-  // Microphone: 16 kHz mono PCM, one 20 ms frame (320 samples) per call. Ignored unless the mic is open.
+  // Microphone: 16 kHz mono PCM, one 20 ms frame (320 samples) per call. While the mic is closed, frames only go
+  // into a rolling pre-roll buffer (last 2.5 s, overwritten continuously, never sent) and the hands-free
+  // follow-up detector; nothing leaves the pendant until the wake word (or a tap) opens the mic.
   void audio(const int16_t* pcm, size_t n, uint64_t now);
-  // On-device wake-word detector fired ("Hey Svaraa"). Hardware TBD; see docs.
-  void wake_word(uint64_t now);
+  // On-device wake-word detector fired ("Hey Svaraa"). Hardware TBD; see docs. `preroll_ms`: how much of the
+  // buffered audio before the detection to send first (covers the detector's latency, so words said straight
+  // after "Hey Svaraa" are not lost). Opens a hands-free session: follow-ups need no wake word until the
+  // wearer has been quiet for follow_up_ms (default 8 s).
+  void wake_word(uint64_t now, uint32_t preroll_ms = 0);
   // Simulator only (no audio fed): the wearer finished speaking.
   void voice_end(uint16_t frames, uint64_t now);
   void tick(uint64_t now);
@@ -248,6 +254,20 @@ class Pendant {
   uint16_t audio_seq_ = 0;
   uint16_t utt_frames_ = 0;
   bool audio_seen_ = false;        // real microphone frames arrived during this utterance
+  // Always-on listening (stands in for the keyword DSP's audio buffer) and the hands-free session.
+  std::deque<std::vector<int16_t>> preroll_;  // last kPreRollMs of mic audio while the mic is closed
+  bool session_ = false;           // hands-free: a wake word opened it; follow-ups need no wake word
+  uint64_t session_until_ = 0;     // session ends here if nobody speaks
+  uint64_t quiet_until_ = 0;       // ignore the speaker's tail right after a reply (echo guard)
+  uint32_t follow_up_ms_ = 8000;   // Settings `follow_up_ms`; 0 = no hands-free follow-ups
+  audio::VoiceActivity onset_;     // speech onset during the follow-up window
+  audio::NoiseFloor ambient_;      // room noise level, tracked while the mic is closed (seeds the detectors)
+  uint32_t onset_run_ms_ = 0;      // follow-up: recent voiced time (grows on voice, shrinks on quiet)
+  void capture(const int16_t* pcm, size_t n, uint64_t now);
+  void replay_preroll(uint32_t ms, uint64_t now);
+  void follow_up_listen(const int16_t* pcm, size_t n, uint64_t now);
+  void end_session(const char* why);
+  void arm_follow_up(uint64_t now);
   std::string note_id_;
   Uuid note_uuid_{};
   uint64_t find_until_ = 0;

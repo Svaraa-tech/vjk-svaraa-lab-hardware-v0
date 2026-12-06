@@ -4,6 +4,9 @@ import { MicInput } from "../../pendant/mic";
 import { CATALOG, trackBytes, type PendantSim, type SimSnapshot } from "../../pendant/sim";
 import { SpeechToText } from "../../pendant/speech";
 
+/** Audio from before the detection that the pendant sends first: covers the browser detector's latency. */
+const WAKE_PREROLL_MS = 1500;
+
 const kb = (b: number) => (b >= 1024 * 1024 ? `${(b / 1024 / 1024).toFixed(1)} MB` : `${Math.round(b / 1024)} KB`);
 
 const PART_LABEL: Record<string, string> = {
@@ -108,7 +111,8 @@ export function VoicePanel({ sim, snap }: { sim: PendantSim; snap: SimSnapshot }
     if (!stt.current) {
       const s = new SpeechToText();
       s.onText = (t) => setInterim(t);
-      s.onWake = () => sim.wakeWord("browser speech recognition (experimental)");
+      // The browser hears the wake word ~1 s late, so the pendant sends 1.5 s of its buffer first.
+      s.onWake = () => sim.wakeWord("browser speech recognition", WAKE_PREROLL_MS);
       s.onError = (m) => setErr(m);
       stt.current = s;
     }
@@ -184,7 +188,11 @@ export function VoicePanel({ sim, snap }: { sim: PendantSim; snap: SimSnapshot }
                 ? `Pendant mic OPEN — ${st.mic.frames} frames (${(st.mic.frames * 0.02).toFixed(1)} s) captured. Pause for ~1 s to finish, or tap again.`
                 : st.voice === "listening" || st.voice === "recording"
                   ? "Waiting for the pendant to finish speaking before it opens the mic…"
-                  : "Mic closed. Tap the gold dot (or say “Hey Svaraa”) and speak."}
+                  : wake && st.mic.hands_free.session
+                    ? `Awake (hands-free): just speak, no wake word needed. Back to sleep after ${Math.ceil(st.mic.hands_free.ms_left / 1000)} s of quiet.`
+                    : wake
+                      ? `Sleeping: the pendant keeps only the last ${(st.mic.preroll_ms / 1000).toFixed(1)} s of audio and discards anything older. Nothing is sent until you say “Hey Svaraa”.`
+                      : "Mic closed. Tap the gold dot (or turn on hands-free below) and speak."}
           </p>
           {interim || snap.phone.heard ? (
             <p className="pd-heard">
@@ -200,14 +208,21 @@ export function VoicePanel({ sim, snap }: { sim: PendantSim; snap: SimSnapshot }
         </p>
       )}
       <div className="pd-row">
-        <button type="button" onClick={() => sim.wakeWord()} title="Simulates the on-device keyword detector firing">
+        <button type="button" onClick={() => sim.wakeWord("button", on ? WAKE_PREROLL_MS : 0)} title="Simulates the on-device keyword detector firing">
           “Hey Svaraa” (detector fired)
         </button>
-        <label className="pd-switch" title="Experimental: Chrome speech recognition listens continuously and sends audio to Google">
+        <label className="pd-switch" title="The wake-word detector here is Chrome/Edge speech recognition, which sends audio to Google while it listens. The pendant itself sends nothing until the wake word.">
           <input type="checkbox" checked={wake} disabled={!on || !sttOk} onChange={(e) => toggleWake(e.target.checked)} />
-          Listen for “Hey Svaraa” (experimental)
+          Hands-free: listen for “Hey Svaraa”
         </label>
       </div>
+      {wake ? (
+        <p className="muted small">
+          Stand-in detector: your browser’s speech recognition (sends audio to Google while on). On the pendant this is
+          an always-on keyword chip; the firmware logic after the detection — pre-roll, streaming, follow-ups, sleep — is
+          the real core.
+        </p>
+      ) : null}
       {u ? (
         <p className="muted small">
           Last request: {u.frames} frames · {kb(u.bytes)} over BLE · {(u.ms / 1000).toFixed(1)} s{" "}

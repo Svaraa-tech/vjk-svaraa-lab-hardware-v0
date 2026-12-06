@@ -40,7 +40,15 @@ export type PendantState = {
   outbox: Array<{ kind: string; event_id: string; sent: boolean; bytes: number }>;
   library: Array<{ track_id: string; title: string }>;
   power: 'active' | 'resting' | 'powering_off' | 'off';
-  mic: { open: boolean; frames: number; level_db: number };
+  mic: {
+    open: boolean;
+    frames: number;
+    level_db: number;
+    /** Audio held in the rolling buffer while the mic is closed (never sent unless a wake word asks). */
+    preroll_ms: number;
+    /** Hands-free session: after "Hey Svaraa", follow-ups need no wake word until follow_up_ms of quiet. */
+    hands_free: { session: boolean; ms_left: number; follow_up_ms: number };
+  };
   flash: {
     total: number;
     partitions: Array<{ name: string; size: number; used: number }>;
@@ -67,7 +75,7 @@ export class PendantCore {
     const fns = {
       init: w('pd_init', null, ['number', 'string', 'number', 'number', 'number']),
       audio: w('pd_audio', null, ['number', 'number', 'number']),
-      wake: w('pd_wake_word', null, ['number']),
+      wake: w('pd_wake_word', null, ['number', 'number']),
       tick: w('pd_tick', null, ['number']),
       button: w('pd_button', null, ['number', 'number']),
       privacy: w('pd_privacy', null, ['number', 'number']),
@@ -93,9 +101,9 @@ export class PendantCore {
     this.fns.audio(p, pcm.length, now);
     this.m._free(p);
   }
-  /** The on-device wake-word detector fired. */
-  wakeWord(now: number) {
-    this.fns.wake(now);
+  /** The on-device wake-word detector fired. `prerollMs`: buffered audio from before the detection to send first. */
+  wakeWord(now: number, prerollMs = 0) {
+    this.fns.wake(now, prerollMs);
   }
   tick(now: number) {
     this.fns.tick(now);
