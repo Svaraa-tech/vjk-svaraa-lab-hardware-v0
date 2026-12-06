@@ -11,7 +11,7 @@
  * - Speech-to-text is the browser's (or a scripted transcript in tests), standing in for the backend's.
  * - Bhajan / clip bytes are generated filler with real sizes and real SHA-256 checks, not real audio.
  */
-import { decodeAdpcmFrame, decodeAdpcmStream } from './adpcm';
+import { ADPCM_FRAME_BYTES, decodeAdpcmFrame, decodeAdpcmStream } from './adpcm';
 import { PendantAudio } from './audio';
 import { BleBridgeClient, DEFAULT_BRIDGE_URL, type BridgeInfo, type SocketLike } from './bridge';
 import { PendantCore, type Effect, type PendantState } from './core';
@@ -106,7 +106,7 @@ export function intentOf(text: string): Phrase | null {
   return null;
 }
 
-/** The phone's bhajan catalogue (what the app could copy onto the pendant). Sizes: Opus 24 kbit/s. */
+/** The phone's bhajan catalogue (what the app could copy onto the pendant). Sizes: IMA ADPCM 16 kHz. */
 export type CatalogTrack = { track_id: string; title: string; minutes: number; match: RegExp };
 export const CATALOG: CatalogTrack[] = [
   { track_id: 'sim-morning-bhajan', title: 'Morning bhajan (placeholder drone)', minutes: 5, match: /morning/i },
@@ -114,9 +114,12 @@ export const CATALOG: CatalogTrack[] = [
   { track_id: 'sim-om-jai-jagdish', title: 'Om Jai Jagdish Hare (placeholder drone)', minutes: 6, match: /aarti|jagdish/i },
   { track_id: 'sim-gayatri-108', title: 'Gayatri Mantra ×108 (placeholder drone)', minutes: 20, match: /gayatri|mantra/i },
 ];
-export const trackBytes = (minutes: number) => Math.round(minutes * 60 * 3000);  // 24 kbit/s = 3000 B/s
+// Everything stored on the pendant is IMA ADPCM, 16 kHz, in 164-byte frames of 20 ms (≈ 8.2 KB/s).
+export const AUDIO_CODEC = 'ima-adpcm-16k';
+const adpcmBytes = (ms: number) => Math.ceil(ms / 20) * ADPCM_FRAME_BYTES;
+export const trackBytes = (minutes: number) => adpcmBytes(minutes * 60_000);
 export const clipMs = (text: string) => 1200 + 65 * text.length;              // must match the firmware
-const clipBytes = (text: string) => Math.round((clipMs(text) / 1000) * 2000);  // Opus 16 kbit/s
+const clipBytes = (text: string) => adpcmBytes(clipMs(text));
 
 type ScheduleItem = { reminder_id: string; text: string; due_at: number; repeat_until_confirmed: boolean; clip_id: string };
 type Download = {
@@ -794,10 +797,18 @@ export class PendantSim {
       case 'say':
         this.audio.say(e.text, 'pendant');
         break;
-      case 'clip':
-        // Pre-rendered reminder clip from flash (spoken here by the browser's voice).
-        this.audio.say(e.text, 'pendant');
+      case 'clip': {
+        // Reminder clip from flash: the audio the phone copied (ADPCM), played as the pendant's speaker would.
+        const bytes = this.core.clipAudio(e.id);
+        const pcm = bytes.length >= ADPCM_FRAME_BYTES ? decodeAdpcmStream(bytes) : new Int16Array(0);
+        if (pcm.some((v) => v !== 0)) {
+          this.audio.queuePcm(pcm);
+          this.log({ who: 'pendant', title: `🔊 reminder clip from flash: ${(pcm.length / 16000).toFixed(1)} s of the phone's audio` });
+        } else {
+          this.audio.say(e.text, 'pendant');  // silent placeholder (virtual phone): the browser voice reads the text
+        }
         break;
+      }
       case 'play':
         this.audio.play();
         break;
@@ -1021,7 +1032,9 @@ export class PendantSim {
   copyContent(contentId: string, kind: 'track' | 'reminder_clip', title: string, size: number, durationMs: number, then?: () => void) {
     if (!this.inRange || this.stateNow().power === 'off') return;
     if (this.downloads.some((d) => d.contentId === contentId)) return;
-    const data = fillerBytes(contentId, size);
+    // The virtual phone has no text-to-speech: its clips are silent ADPCM frames (the Lab speaks the text
+    // instead). The real app sends real speech, which the Lab plays from the pendant's flash.
+    const data = kind === 'reminder_clip' ? new Uint8Array(size) : fillerBytes(contentId, size);
     const tid = ++this.tid & 0xffff;
     this.downloads.push({ tid, contentId, kind, title, data, offset: 0, state: 'begin', started: this.now, then });
     this.command(Cmd.CONTENT_BEGIN, {
@@ -1031,7 +1044,7 @@ export class PendantSim {
       title,
       size,
       sha256: sha256(data),
-      codec: kind === 'track' ? 'opus-24k' : 'opus-16k',
+      codec: AUDIO_CODEC,
       duration_ms: durationMs,
     });
   }

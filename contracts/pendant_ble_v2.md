@@ -190,7 +190,7 @@ CBOR map `{1: code, 2: body (text keys), 3: signature}`. Key 3 and frame kind 2 
 | 9 | `drill.start` | **yes** | `drill_id` |
 | 10 | `voice.sos` | no | — (the phone heard "help me") |
 | 11 | `reminder.respond` | no | `reminder_id`, `due_at`, `response` — the phone heard "I have taken it" |
-| 12 | `content.begin` | no¹ | `transfer_id`, `content_id`, `kind` (`track`/`reminder_clip`), `title`, `size`, `sha256` (bstr32), `codec`, `duration_ms` |
+| 12 | `content.begin` | no¹ | `transfer_id`, `content_id`, `kind` (`track`/`reminder_clip`), `title`, `size`, `sha256` (bstr32), `codec` (must be `ima-adpcm-16k`, §6.4), `duration_ms` |
 | 13 | `content.commit` | no¹ | `transfer_id` |
 | 14 | `content.delete` | no¹ | `content_id` (factory content is protected) |
 | 15 | `note.fetch` | no | `note_id`, `transfer_id` — pendant sends the note on CONTENT notifications |
@@ -211,6 +211,9 @@ updates are ignored, and the reducer never moves an incident backwards.
 5 minutes apart" job itself, so it works with the phone away. The pendant **cannot synthesise speech**: it plays the
 clip `clip_id` that the phone copied to flash (§6). Without the clip it plays a stored generic prompt ("You have a
 reminder. Your phone has the details."). Clips no longer referenced by the schedule are deleted automatically.
+The clock is the pendant's own (UTC from `time.sync`, kept by its 32.768 kHz crystal): reminders fire with the phone
+away, but never before the first `time.sync` after a power-on. The phone keys each clip on reminder id + text, so an
+edited reminder gets a new clip.
 
 ## 6. Replies and content transfer
 
@@ -224,7 +227,7 @@ forwarded to the backend. CBOR `{1: code, 2: body}`:
 
 `result` values: `ready` (send data; `bytes` = offset to start from, non-zero when resuming), `already_stored`, `stored`,
 `no_space` (`bytes` = free space), `hash_mismatch`, `incomplete`, `bad_offset` (`bytes` = where to continue),
-`too_long`, `protected`, `bad_request`, `deleted`, `not_found`, `sending` / `sent` (note uploads; `detail` = SHA-256 hex).
+`too_long`, `protected`, `bad_request` (also: codec not `ima-adpcm-16k` or size not whole 164-byte frames), `deleted`, `not_found`, `sending` / `sent` (note uploads; `detail` = SHA-256 hex).
 
 ### 6.1 Phone → pendant (bhajans, reminder clips)
 
@@ -238,7 +241,7 @@ pendant: reply stored (size and SHA-256 match) or hash_mismatch / incomplete (sp
 ```
 
 A transfer cut by a disconnect resumes: the same `content.begin` (same `sha256`) answers `ready` with the offset reached.
-The simulation assumes ≈ 35 KB/s (an 8-minute bhajan ≈ 1.4 MB in ≈ 40 s); real phones range roughly 20–100+ KB/s,
+The simulation assumes ≈ 35 KB/s (an 8-minute bhajan ≈ 3.9 MB in ≈ 110 s; a 3 s reminder clip ≈ 25 KB in under 1 s); real phones range roughly 20–100+ KB/s,
 to be measured on the nRF5340 DK.
 
 ### 6.2 Flash layout (external QSPI NOR; the nRF5340's internal 1 MB holds only MCUboot + firmware)
@@ -246,22 +249,30 @@ to be measured on the nRF5340 DK.
 | Area | 16 MB pendant | 8 MB nRF5340 DK |
 |---|---|---|
 | Firmware update slot (MCUboot secondary: app + network core) | 1.5 MB | 1.5 MB |
-| Fixed voice prompts | 512 KB | 512 KB |
-| Reminder clips (48 h, Opus 16 kbit/s ≈ 9–15 KB each) | 512 KB | 512 KB |
+| Fixed voice prompts (≈ 50 × 3 s) | 1.5 MB | 1.5 MB |
+| Reminder clips (48 h; ≈ 25 KB per 3 s clip, ≈ 2 min in all) | 1 MB | 1 MB |
 | Outbox | 64 KB | 64 KB |
 | Settings, keys, schedule | 64 KB | 64 KB |
 | Offline voice notes | 1 MB | 1 MB |
 | Logs | 256 KB | 256 KB |
-| **Bhajans** (rest; Opus 24 kbit/s ≈ 180 KB/min) | **≈ 12.1 MB ≈ 68 min** | **≈ 4.1 MB ≈ 23 min** |
+| **Bhajans** (rest; ADPCM ≈ 480 KB/min) | **≈ 10.6 MB ≈ 22 min** | **≈ 2.6 MB ≈ 5 min** |
 
-Sizes are rounded up to 4 KB erase sectors. One bhajan is installed at the factory and cannot be deleted by the phone.
-Opus decoding speed on the nRF5340 must be measured; if it is too slow, IMA ADPCM (≈ 480 KB/min) cuts bhajan time to
-about a third.
+Sizes are rounded up to 4 KB erase sectors. One bhajan (5 min, ≈ 2.4 MB) is installed at the factory and cannot be
+deleted by the phone, which leaves little room on the 8 MB DK.
+
+### 6.4 Audio format of stored content (decided: ADPCM, not Opus)
+
+Everything copied to the pendant (bhajans, reminder clips) and everything it records (voice notes) is **IMA ADPCM,
+16 kHz mono**, codec name `ima-adpcm-16k`: the file is a plain sequence of self-contained 164-byte frames
+(`[predictor i16 LE][step index u8][0][160 bytes = 320 samples]`, 20 ms each, ≈ 8.2 KB/s), exactly the frames of
+AUDIO_TX / AUDIO_RX (§2.1). One decoder on the pendant, no licence or CPU questions; the cost is ≈ 4× the size of Opus.
+The phone makes a clip by asking the backend for 16 kHz PCM (`GET /api/v1/tts?format=pcm16&rate=16000`) and encoding
+it with the same ADPCM encoder it uses for AUDIO_RX. `duration_ms` may be 0 (the pendant derives it from the size).
 
 ### 6.3 Pendant → phone (offline voice notes)
 
 With the phone away, a tap records a note (after a short spoken prompt and a beep, up to 30 s, ending on silence) as
-ADPCM into the notes area (1 MB ≈ 2 min of ADPCM; Opus would hold ≈ 8 min). Then:
+ADPCM into the notes area (1 MB ≈ 2 min). Then:
 
 ```
 pendant: event voice_note.recorded {note_id, duration_ms, bytes, codec, sha256}   (outbox, delivered on reconnect)

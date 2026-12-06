@@ -126,6 +126,11 @@ class Pendant {
   const std::vector<OutboxItem>& outbox() const { return outbox_; }
   const std::vector<Reminder>& reminders() const { return reminders_; }
   const Flash& flash() const { return flash_; }
+  /** Audio of a stored reminder clip (ADPCM frames), or nullptr. The speaker plays it when the reminder rings. */
+  const std::vector<uint8_t>* clip_audio(const std::string& id) const {
+    const StoredItem* it = flash_.find(id);
+    return it && it->complete && it->part == Part::ReminderClips ? &it->data : nullptr;
+  }
   Power power() const { return power_; }
   bool linked() const { return connected_ && link_ready_; }
   const char* voice_state() const;

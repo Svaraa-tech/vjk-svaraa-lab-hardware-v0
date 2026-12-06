@@ -87,8 +87,17 @@ export class PendantCore {
       voiceEnd: w('pd_voice_end', null, ['number', 'number']),
       state: w('pd_state', 'string', ['number']),
       drain: w('pd_drain', 'string', []),
+      clip: w('pd_clip', 'string', ['string']),
     };
     return new PendantCore(m, fns);
+  }
+
+  /** ADPCM bytes of a reminder clip stored on flash (empty when the pendant has none). */
+  clipAudio(id: string): Uint8Array {
+    const hex = this.fns.clip(id) as string;
+    const out = new Uint8Array(hex.length / 2);
+    for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+    return out;
   }
 
   init(seed: number, deviceId: string, now: number, buttonDown = false, flashMb = 16) {

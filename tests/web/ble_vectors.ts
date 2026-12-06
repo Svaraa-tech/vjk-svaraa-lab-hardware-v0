@@ -128,10 +128,10 @@ export async function generate(): Promise<unknown> {
   collect('utterance end');
 
   // Phone copies a small reminder clip: content.begin -> CONTENT writes -> content.commit.
-  const clip = Uint8Array.from({ length: 400 }, (_, i) => (i * 31 + 7) & 0xff);
+  const clip = Uint8Array.from({ length: 3 * 164 }, (_, i) => (i * 31 + 7) & 0xff);  // 3 ADPCM frames = 60 ms
   command(Cmd.CONTENT_BEGIN,
-    { transfer_id: 5, content_id: 'clip-demo', kind: 'reminder_clip', title: 'Reminder clip', size: clip.length, sha256: sha256(clip), codec: 'opus-16k', duration_ms: 1600 },
-    { transfer_id: 5, content_id: 'clip-demo', kind: 'reminder_clip', title: 'Reminder clip', size: clip.length, sha256_hex: toHex(sha256(clip)), codec: 'opus-16k', duration_ms: 1600 });
+    { transfer_id: 5, content_id: 'clip-demo', kind: 'reminder_clip', title: 'Reminder clip', size: clip.length, sha256: sha256(clip), codec: 'ima-adpcm-16k', duration_ms: 60 },
+    { transfer_id: 5, content_id: 'clip-demo', kind: 'reminder_clip', title: 'Reminder clip', size: clip.length, sha256_hex: toHex(sha256(clip)), codec: 'ima-adpcm-16k', duration_ms: 60 });
   collect('after content.begin');
   const writes: string[] = [];
   for (let off = 0; off < clip.length; off += 176) {
@@ -139,8 +139,8 @@ export async function generate(): Promise<unknown> {
     writes.push(toHex(pk));
     core.write(Channel.CONTENT, pk, now);
   }
-  vectors.push({ name: 'phone sends CONTENT (400-byte clip in 3 writes)', direction: 'phone_to_pendant', characteristic: 'CONTENT',
-    input: 'bytes[i] = (i*31 + 7) & 0xff, i = 0..399', packets: writes });
+  vectors.push({ name: 'phone sends CONTENT (492-byte ADPCM clip in 3 writes)', direction: 'phone_to_pendant', characteristic: 'CONTENT',
+    input: 'bytes[i] = (i*31 + 7) & 0xff, i = 0..491 (3 ADPCM frames)', packets: writes });
   command(Cmd.CONTENT_COMMIT, { transfer_id: 5 }, { transfer_id: 5 });
   collect('after content.commit');
 

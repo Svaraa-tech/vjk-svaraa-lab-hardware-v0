@@ -21,7 +21,7 @@ mkdirSync(dirname(out), { recursive: true });
 
 const exported = [
   'pd_init', 'pd_tick', 'pd_button', 'pd_privacy', 'pd_accel', 'pd_altitude', 'pd_battery',
-  'pd_link', 'pd_ble_write', 'pd_voice_end', 'pd_audio', 'pd_wake_word', 'pd_state', 'pd_drain', 'malloc', 'free',
+  'pd_link', 'pd_ble_write', 'pd_voice_end', 'pd_audio', 'pd_wake_word', 'pd_state', 'pd_drain', 'pd_clip', 'malloc', 'free',
 ].map((n) => `_${n}`);
 
 const args = [
