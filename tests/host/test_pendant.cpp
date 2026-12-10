@@ -188,13 +188,14 @@ static std::string copy_content(Phone& ph, uint16_t tid, const std::string& id, 
   auto sha = h.finish();
   if (corrupt_hash) sha[0] ^= 1;
   cbor::Writer b;
-  b.map(7);
+  b.map(8);
   b.key("transfer_id"); b.uint(tid);
   b.key("content_id"); b.text(id);
   b.key("kind"); b.text(kind);
   b.key("title"); b.text(id);
   b.key("size"); b.uint(data.size());
   b.key("sha256"); b.bytes(sha.data(), 32);
+  b.key("codec"); b.text("ima-adpcm-16k");
   b.key("duration_ms"); b.uint(4000);
   ph.command(Cmd::ContentBegin, b);
   if (last_result(ph) != "ready") return last_result(ph);
@@ -540,7 +541,7 @@ int main() {
     p.boot(0, false);
     Phone ph{p};
     ph.connect();
-    std::vector<uint8_t> track(60'000);
+    std::vector<uint8_t> track(366 * 164);  // whole ADPCM frames
     for (size_t i = 0; i < track.size(); ++i) track[i] = static_cast<uint8_t>(i * 7 + 3);
     CHECK(copy_content(ph, 1, "chalisa", "track", track) == "stored");
     CHECK(state(p, ph.now).find("\"track_id\":\"chalisa\"") != std::string::npos);
@@ -550,9 +551,10 @@ int main() {
     CHECK(copy_content(ph, 2, "chalisa", "track", track) == "already_stored");
     CHECK(copy_content(ph, 3, "bad", "track", track, true) == "hash_mismatch");
     CHECK(p.flash().find("bad") == nullptr);
-    std::vector<uint8_t> huge(8 * 1024 * 1024);
+    std::vector<uint8_t> huge(51'150 * 164);  // ≈ 8 MB of ADPCM
     cbor::Writer b;
-    b.map(6);
+    b.map(7);
+    b.key("codec"); b.text("ima-adpcm-16k");
     b.key("transfer_id"); b.uint(4);
     b.key("content_id"); b.text("huge");
     b.key("kind"); b.text("track");
@@ -561,7 +563,19 @@ int main() {
     uint8_t z[32] = {};
     b.key("sha256"); b.bytes(z, 32);
     ph.command(Cmd::ContentBegin, b);
-    CHECK(last_result(ph) == "no_space");  // 8 MB DK: ~4.1 MB for bhajans
+    CHECK(last_result(ph) == "no_space");  // 8 MB DK: ~2.6 MB for bhajans
+    // Only ADPCM in whole frames is accepted (one decoder on the pendant; Opus was dropped).
+    cbor::Writer op;
+    op.map(7);
+    op.key("transfer_id"); op.uint(5);
+    op.key("content_id"); op.text("opus-track");
+    op.key("kind"); op.text("track");
+    op.key("title"); op.text("opus");
+    op.key("size"); op.uint(1640);
+    op.key("sha256"); op.bytes(z, 32);
+    op.key("codec"); op.text("opus-24k");
+    ph.command(Cmd::ContentBegin, op);
+    CHECK(last_result(ph) == "bad_request" && p.flash().find("opus-track") == nullptr);
     cbor::Writer del; del.map(1); del.key("content_id"); del.text("sim-morning-bhajan");
     ph.command(Cmd::ContentDelete, del);
     CHECK(last_result(ph) == "protected");
@@ -580,8 +594,11 @@ int main() {
     const uint64_t utc0 = 1'790'000'000'000ULL;
     cbor::Writer t; t.map(1); t.key("utc_ms"); t.uint(utc0 + ph.now);
     ph.command(Cmd::TimeSync, t);
-    std::vector<uint8_t> clip(24'000, 0x5a);
+    std::vector<uint8_t> clip(147 * 164);  // ≈ 2.9 s of ADPCM
+    for (size_t i = 0; i < clip.size(); ++i) clip[i] = static_cast<uint8_t>(i * 13 + 1);
     CHECK(copy_content(ph, 9, "clip-bp", "reminder_clip", clip) == "stored");
+    // The clip audio is kept byte for byte on flash: that is what the speaker plays at due time.
+    CHECK(p.clip_audio("clip-bp") && *p.clip_audio("clip-bp") == clip);
     cbor::Writer s;
     s.map(1);
     s.key("items"); s.array(1);

@@ -42,8 +42,8 @@ export const SCENARIOS: Scenario[] = [
       await sim.say('bhajan');
       await sim.waitQuiet();
       if (!alive()) return;
-      sim.narrate('Not on the pendant yet: the phone copies 8 minutes of Opus audio (≈1.4 MB) into the bhajan area of the flash.');
-      await sim.until(() => sim.snapshot().state.playing !== null, 120_000);
+      sim.narrate('Not on the pendant yet: the phone copies 8 minutes of ADPCM audio (≈3.9 MB) into the bhajan area of the flash.');
+      await sim.until(() => sim.snapshot().state.playing !== null, 240_000);
       if (!alive()) return;
       sim.narrate('Copied and checked (SHA-256). Playing from the pendant’s own storage (placeholder drone). A tap stops it.');
       await sim.wait(8000);
@@ -399,19 +399,19 @@ export const SCENARIOS: Scenario[] = [
   {
     id: 'storage',
     pillar: 'Recite',
-    title: 'Flash full on the 8 MB development board',
+    title: 'Flash full: no space for a 20-minute mantra',
     summary: 'Copies an aarti (fits), then a 20-minute Gayatri mantra (does not fit): the pendant refuses before any data is sent.',
-    flashMb: 8,
+    flashMb: 16,
     async run(sim, alive) {
-      sim.narrate('nRF5340 DK: 8 MB flash, about 4 MB of it for bhajans. One bhajan is there from the factory.');
+      sim.narrate('Pendant: 16 MB flash, about 10.6 MB of it for bhajans (≈ 21 min of ADPCM). One 5-minute bhajan is there from the factory.');
       await sim.wait(1500);
       sim.copyTrack('sim-om-jai-jagdish');
-      await sim.until(() => sim.hasOnPendant('sim-om-jai-jagdish'), 90_000);
+      await sim.until(() => sim.hasOnPendant('sim-om-jai-jagdish'), 150_000);
       if (!alive()) return;
-      sim.narrate('Now the 20-minute Gayatri mantra (3.6 MB). Not enough space left.');
+      sim.narrate('Now the 20-minute Gayatri mantra (9.8 MB of ADPCM). Not enough space left.');
       sim.copyTrack('sim-gayatri-108');
       await sim.wait(3000);
-      sim.narrate('Refused up front (no_space): the phone must delete something first, or the pendant needs a 16 MB chip.');
+      sim.narrate('Refused up front (no_space): the phone must delete something first, or the pendant needs a bigger chip.');
     },
   },
 ];

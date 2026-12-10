@@ -138,17 +138,17 @@ std::string Pendant::uuid_str(const Uuid& u) {
 
 Pendant::Pendant(uint64_t seed, std::string device_id, uint32_t flash_mb)
     : rng_(seed), device_id_(std::move(device_id)), flash_(flash_mb) {
-  // Factory image: one bhajan (5 min, Opus 24 kbit/s ≈ 900 KB) and the fixed voice prompts.
+  // Factory image: one bhajan (5 min of IMA ADPCM 16 kHz ≈ 2.4 MB) and the fixed voice prompts.
   StoredItem t;
   t.id = "sim-morning-bhajan";
   t.part = Part::Library;
   t.title = "Morning bhajan (placeholder drone)";
-  t.codec = "opus-24k";
-  t.size = t.received = 900'000;
+  t.codec = kAudioCodec;
+  t.size = t.received = 300'000 / kAdpcmFrameMs * kAdpcmFrameBytes;
   t.duration_ms = 300'000;
   t.complete = t.factory = true;
   flash_.allocate(std::move(t));
-  flash_.set_fixed_used(Part::Prompts, 420 * KB);  // ~50 prompts × 3 s, Opus 16 kbit/s
+  flash_.set_fixed_used(Part::Prompts, 1230 * KB);  // ~50 prompts × 3 s, ADPCM 16 kHz
   flash_.set_fixed_used(Part::Settings, 8 * KB);
   flash_.set_fixed_used(Part::Logs, 16 * KB);
 }
@@ -1127,6 +1127,12 @@ void Pendant::on_command(const ble::Reassembler::Message& m, uint64_t now) {
         content_result(t, content_id, "bad_request", 0);
         break;
       }
+      // One decoder on the pendant: everything stored is ADPCM in whole 164-byte frames.
+      if (codec != kAudioCodec || size % kAdpcmFrameBytes != 0) {
+        content_result(t, content_id, "bad_request", 0, "codec must be ima-adpcm-16k in whole 164-byte frames");
+        log("content.begin " + content_id + ": refused (codec " + (codec.empty() ? "?" : codec) + ", " + std::to_string(size) + " B)");
+        break;
+      }
       if (StoredItem* old = flash_.find(content_id)) {
         if (old->complete && old->sha == sha) { content_result(t, content_id, "already_stored", old->size); break; }
         const bool same = !old->complete && old->sha == sha && old->size == size;
@@ -1148,7 +1154,8 @@ void Pendant::on_command(const ble::Reassembler::Message& m, uint64_t now) {
       item.title = title;
       item.codec = codec;
       item.size = static_cast<uint32_t>(size);
-      item.duration_ms = static_cast<uint32_t>(duration);
+      item.duration_ms = static_cast<uint32_t>(duration ? duration : size / kAdpcmFrameBytes * kAdpcmFrameMs);
+      if (part == Part::ReminderClips) item.data.reserve(size);
       item.sha = sha;
       if (!flash_.allocate(std::move(item))) {
         content_result(t, content_id, "no_space", flash_.free_bytes(part));
@@ -1283,6 +1290,7 @@ void Pendant::on_content(const uint8_t* p, size_t n, uint64_t now) {
     return;
   }
   it->running.update(p + 6, len);
+  if (it->part == Part::ReminderClips) it->data.insert(it->data.end(), p + 6, p + 6 + len);  // played when it rings
   it->received += static_cast<uint32_t>(len);
 }
 

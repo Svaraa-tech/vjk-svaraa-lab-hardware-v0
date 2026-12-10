@@ -3,7 +3,8 @@
  * and checks the bytes that cross the air in both directions. Run: node tests/web/run_pendant_bridge.mjs
  */
 import type { SocketLike } from '../../apps/workbench/src/pendant/bridge';
-import { Channel, Cmd, FrameKind, Op, Reassembler, encodeCommand, eventToJson, fragment, uuidToBytes } from '../../apps/workbench/src/pendant/protocol';
+import { Channel, Cmd, FrameKind, Op, Reassembler, contentPacket, decodeReply, encodeCommand, eventToJson, fragment, uuidToBytes } from '../../apps/workbench/src/pendant/protocol';
+import { sha256 } from '../../apps/workbench/src/pendant/sha256';
 import { PendantSim } from '../../apps/workbench/src/pendant/sim';
 
 type Msg = { type: string; ch?: number; data?: string; on?: boolean };
@@ -71,11 +72,6 @@ export async function bridgeChecks(): Promise<Check[]> {
   run(500);
   check('STATUS notified to the phone', bridge.notifies(Channel.STATUS).length > 0);
 
-  // Wearer holds the gold button 4 s -> sos.created goes out as EVENT indications.
-  sim.button(true);
-  run(4300);
-  sim.button(false);
-  run(500);
   const events = () => {
     const asm = new Reassembler();
     const out: ReturnType<typeof eventToJson>[] = [];
@@ -85,6 +81,46 @@ export async function bridgeChecks(): Promise<Check[]> {
     }
     return out;
   };
+  // Offline reminder from the real app: copy an ADPCM clip, send the schedule, the pendant plays it from flash at due time.
+  const clip = Uint8Array.from({ length: 50 * 164 }, (_, i) => (i % 164 < 4 ? 0 : (i * 13 + 1) & 0xff)); // 1 s, audible
+  command(Cmd.CONTENT_BEGIN, {
+    transfer_id: 9, content_id: 'rc-test', kind: 'reminder_clip', title: 'BP tablet', size: clip.length,
+    sha256: sha256(clip), codec: 'ima-adpcm-16k', duration_ms: 0,
+  });
+  run(200);
+  for (let off = 0; off < clip.length; off += 176) bridge.phoneWrites(Channel.CONTENT, contentPacket(9, off, clip.subarray(off, off + 176)));
+  command(Cmd.CONTENT_COMMIT, { transfer_id: 9 });
+  run(300);
+  const replies = () => {
+    const asm = new Reassembler();
+    const out: Record<string, unknown>[] = [];
+    for (const f of bridge.notifies(Channel.EVENT)) {
+      const m = asm.accept(f);
+      if (m && m.kind === FrameKind.REPLY) out.push(decodeReply(m.payload).body as Record<string, unknown>);
+    }
+    return out;
+  };
+  check('real app\'s ADPCM clip stored on flash', replies().some((r) => r.content_id === 'rc-test' && r.result === 'stored'));
+  const utcNow = sim.snapshot().state.utc_ms ?? 0;
+  command(Cmd.REMINDER_SCHEDULE, {
+    version: 'v1',
+    items: [{ reminder_id: uuidToBytes('b4c1c6a2-5f00-4d6e-9f43-0f2b9e0a1c11'), due_at: utcNow + 3000, text: 'BP tablet', repeat_until_confirmed: true, clip_id: 'rc-test' }],
+  });
+  run(4000);
+  check('reminder rang from the pendant clock and played the app\'s clip', sim.snapshot().timeline.some((t) => t.title.startsWith('🔊 reminder clip from flash: 1.0 s')));
+  check('reminder.fired went to the phone', events().some((e) => e.kind === 'reminder.fired'));
+  sim.button(true);
+  run(150);
+  sim.button(false);
+  run(1500);
+  const answered = events().find((e) => e.kind === 'reminder.responded');
+  check('a tap answers "taken" and the phone gets reminder.responded', answered?.payload.response === 'taken', JSON.stringify(answered?.payload));
+
+  // Wearer holds the gold button 4 s -> sos.created goes out as EVENT indications.
+  sim.button(true);
+  run(4300);
+  sim.button(false);
+  run(500);
   const sos = events().find((e) => e.kind === 'sos.created');
   check('sos.created reached the phone over EVENT', !!sos && sos.payload.trigger === 'manual_button', JSON.stringify(sos?.payload));
 

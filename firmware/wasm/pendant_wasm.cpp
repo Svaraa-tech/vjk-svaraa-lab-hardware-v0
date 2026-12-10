@@ -12,7 +12,7 @@ using svaraa::pendant::Pendant;
 
 namespace {
 std::unique_ptr<Pendant> g;
-std::string g_state, g_drain;
+std::string g_state, g_drain, g_clip;
 
 void json_str(std::string& o, const std::string& s) {
   o += '"';
@@ -52,6 +52,19 @@ EMSCRIPTEN_KEEPALIVE void pd_wake_word(double now, int preroll_ms) { if (g) g->w
 EMSCRIPTEN_KEEPALIVE const char* pd_state(double now) {
   g_state = g ? g->state_json(ms(now)) : "{}";
   return g_state.c_str();
+}
+
+// A stored reminder clip's audio as hex (ADPCM frames), "" when there is none. The Lab plays it when a
+// "clip" effect fires, as the pendant's speaker would.
+EMSCRIPTEN_KEEPALIVE const char* pd_clip(const char* id) {
+  static const char* hex = "0123456789abcdef";
+  g_clip.clear();
+  const std::vector<uint8_t>* a = g && id ? g->clip_audio(id) : nullptr;
+  if (a) {
+    g_clip.reserve(a->size() * 2);
+    for (uint8_t b : *a) { g_clip += hex[b >> 4]; g_clip += hex[b & 15]; }
+  }
+  return g_clip.c_str();
 }
 
 // Everything the pendant produced since the last call:

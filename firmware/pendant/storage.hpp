@@ -5,8 +5,12 @@
 // on an external QSPI NOR chip (nRF5340 DK: 8 MB MX25R64; pendant PCB: 16 MB proposed). Sizes are
 // rounded up to 4 KB erase sectors, as on real NOR flash.
 //
-// In the simulator the bytes of bhajans and clips are not kept (only size + a running SHA-256, which is
-// what decides whether a transfer succeeded); voice notes keep their bytes because they are uploaded.
+// All stored audio is IMA ADPCM, 16 kHz mono, in self-contained 164-byte frames of 20 ms (the same frames as
+// AUDIO_TX / AUDIO_RX), ≈ 8.2 KB/s. Opus was dropped (decoder cost and licensing-free simplicity on the nRF5340).
+//
+// In the simulator the bytes of bhajans are not kept (only size + a running SHA-256, which is what decides
+// whether a transfer succeeded); reminder clips keep their bytes so they can be played, and voice notes keep
+// theirs because they are uploaded.
 #include <array>
 #include <cstdint>
 #include <string>
@@ -33,6 +37,9 @@ inline const char* part_name(Part p) {
 }
 
 constexpr uint32_t kSector = 4096;
+constexpr uint32_t kAdpcmFrameBytes = 164;   // [predictor i16 LE][step index][0][160 bytes = 320 samples]
+constexpr uint32_t kAdpcmFrameMs = 20;
+constexpr const char* kAudioCodec = "ima-adpcm-16k";
 constexpr uint32_t KB = 1024;
 inline uint32_t sectors(uint32_t bytes) { return (bytes + kSector - 1) / kSector * kSector; }
 
@@ -46,8 +53,8 @@ struct FlashLayout {
     l.total = mb * 1024 * KB;
     auto set = [&](Part p, uint32_t b) { l.size[static_cast<size_t>(p)] = b; };
     set(Part::OtaSlot, 1536 * KB);       // MCUboot secondary slot: next app-core + net-core image during an update
-    set(Part::Prompts, 512 * KB);        // fixed voice prompts ("Are you okay?", "Help is coming", …)
-    set(Part::ReminderClips, 512 * KB);  // pre-rendered spoken reminders for the next 48 h
+    set(Part::Prompts, 1536 * KB);       // fixed voice prompts ("Are you okay?", "Help is coming", …), ADPCM
+    set(Part::ReminderClips, 1024 * KB); // pre-rendered spoken reminders for the next 48 h: ≈ 2 min of ADPCM
     set(Part::Outbox, 64 * KB);          // unsent events (64 slots + wear levelling)
     set(Part::Settings, 64 * KB);        // keys, bonding, schedule, settings
     set(Part::Notes, 1024 * KB);         // offline voice notes until the phone takes them
