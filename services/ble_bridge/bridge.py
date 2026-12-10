@@ -23,6 +23,10 @@ Limits (stated, not hidden): bless cannot report connects/disconnects or the neg
 phone's LINK_READY write marks "linked" (as with the Python audio simulator). Stopping the radio (pendant
 switched off) is how the phone sees a disconnect.
 
+The tab can come and go while the phone stays connected (page reload, hot reload, a second tab). The phone only
+sends LINK_READY on a new Bluetooth connection, so the bridge keeps the last one and replays it to a tab that
+connects later, together with the control and command writes that arrived meanwhile. The link survives the reload.
+
 Run:  python services/ble_bridge/bridge.py            (then open Pendant Lab → "Real phone over Bluetooth")
 """
 from __future__ import annotations
@@ -37,6 +41,7 @@ import operator
 import platform
 import re
 import sys
+from collections import deque
 from collections.abc import Callable
 from typing import Any
 
@@ -68,8 +73,16 @@ PHONE_WRITES = {AUDIO_RX, CONTROL, COMMAND, CONTENT}
 PENDANT_SENDS = {AUDIO_TX, CONTROL, EVENT, STATUS, CONTENT}
 
 LINK_READY = 0x80
-NOTIFY_RETRIES = 40            # TX queue full: back off briefly instead of dropping
 NOTIFY_RETRY_DELAY_S = 0.005
+# TX queue full: how long to keep trying before a packet is dropped. Microphone audio is real time, so a frame that
+# cannot go out within ~15 ms is stale and is dropped (it must not hold up an SOS event behind it). Everything else
+# (EVENT, CONTROL, STATUS, CONTENT) waits up to 2 s: losing one costs a 20 s resend or a broken transfer.
+NOTIFY_RETRIES = {AUDIO_TX: 3}
+NOTIFY_RETRIES_DEFAULT = 400
+# Phone writes kept while no Pendant Lab tab is connected (delivered when one connects). Audio and content are not
+# kept: stale audio is useless and a content transfer resumes from where the pendant says.
+PENDING_CHANNELS = {CONTROL, COMMAND}
+PENDING_MAX = 200
 
 # Browser pages allowed to drive the bridge. Anything else (another website open in the same browser) is refused.
 LOCAL_ORIGIN = re.compile(r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$")
@@ -118,6 +131,9 @@ class Bridge:
         self._out: asyncio.Queue[str] | None = None
         self._sender: asyncio.Task[None] | None = None
         self._tx_lock = asyncio.Lock()
+        # The phone's last LINK_READY (it is still connected until the radio stops), for a tab that connects later.
+        self.phone_link: bytes | None = None
+        self._pending: deque[tuple[int, bytes]] = deque(maxlen=PENDING_MAX)
         self.drops = 0
         self.dropped_writes = 0
         self.counts: dict[str, int] = {}
@@ -142,6 +158,8 @@ class Bridge:
         if not self.radio_on:
             return
         self.radio_on = False
+        self.phone_link = None      # the phone is disconnected now
+        self._pending.clear()
         try:
             await self.server.stop()
         except Exception:  # noqa: BLE001 — stopping; nothing useful to do with a failure
@@ -185,16 +203,24 @@ class Bridge:
         if ch is None or ch not in PHONE_WRITES:
             log.debug("write to unexpected characteristic %s", uuid)
             return
-        if ch == CONTROL and data[:1] == bytes([LINK_READY]) and len(data) == 3:
+        link_ready = ch == CONTROL and data[:1] == bytes([LINK_READY]) and len(data) == 3
+        if link_ready:
             log.info("phone linked (LINK_READY, MTU %d)", (data[1] << 8) | data[2])
+            self.phone_link = data
+            self._pending.clear()   # a new connection: what was waiting belonged to the old one
         self._count(f"phone {CH_NAME[ch]}")
         if self.verbose:
             log.info("phone → pendant  %s", describe(ch, data))
         if self._out is None:
-            self.dropped_writes += 1
-            if self.dropped_writes == 1 or self.dropped_writes % 50 == 0:
-                log.warning("phone wrote %s but no Pendant Lab tab is connected (%d dropped). Open the workbench → "
-                            "Pendant Lab → 'Real phone over Bluetooth'.", CH_NAME[ch], self.dropped_writes)
+            if link_ready:
+                log.info("no Pendant Lab tab yet: the link is kept and handed to the tab when it connects")
+            elif ch in PENDING_CHANNELS:
+                self._pending.append((ch, data))
+            else:
+                self.dropped_writes += 1
+                if self.dropped_writes == 1 or self.dropped_writes % 50 == 0:
+                    log.warning("phone wrote %s but no Pendant Lab tab is connected (%d dropped). Open the workbench → "
+                                "Pendant Lab → 'Real phone over Bluetooth'.", CH_NAME[ch], self.dropped_writes)
             return
         self._out.put_nowait(json.dumps({"type": "write", "ch": ch, "data": b64(data)}))
 
@@ -212,14 +238,15 @@ class Bridge:
         uuid = char_uuid(ch)
         async with self._tx_lock:
             self.server.get_characteristic(uuid).value = bytearray(data)
-            for _ in range(NOTIFY_RETRIES):
+            for _ in range(NOTIFY_RETRIES.get(ch, NOTIFY_RETRIES_DEFAULT)):
                 # macOS returns False while CoreBluetooth's TX queue is full; other backends return True/None.
                 if self.server.update_value(SERVICE_UUID, uuid) is not False:
                     return True
                 await asyncio.sleep(NOTIFY_RETRY_DELAY_S)
         self.drops += 1
-        if self.drops == 1 or self.drops % 50 == 0:
-            log.warning("notification dropped (BLE TX queue stayed full); %d so far", self.drops)
+        self._count(f"dropped {CH_NAME[ch]}")
+        if ch != AUDIO_TX or self.drops == 1 or self.drops % 50 == 0:
+            log.warning("%s notification dropped (BLE TX queue stayed full); %d so far", CH_NAME[ch], self.drops)
         return False
 
     async def handle_message(self, text: str) -> None:
@@ -255,6 +282,13 @@ class Bridge:
         self._send({"type": "bridge", "protocol": BRIDGE_PROTOCOL, "name": self.name,
                     "platform": f"{platform.system()} {platform.release()}", "pair": self.pair})
         self._send({"type": "radio", "on": self.radio_on})
+        # The phone is still connected from before this tab: hand the link over, then what it wrote meanwhile.
+        if self.radio_on and self.phone_link is not None:
+            log.info("handing the phone's link (and %d waiting write(s)) to the new tab", len(self._pending))
+            self._send({"type": "write", "ch": CONTROL, "data": b64(self.phone_link)})
+            while self._pending:
+                ch, data = self._pending.popleft()
+                self._send({"type": "write", "ch": ch, "data": b64(data)})
 
     def detach(self) -> None:
         if self._sender is not None:

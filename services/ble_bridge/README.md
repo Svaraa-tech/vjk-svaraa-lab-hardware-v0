@@ -74,6 +74,12 @@ protocol working, not a bug.
 - The negotiated MTU is whatever the phone reports in LINK_READY.
 - Radio range, throughput limits, power use and pairing security of the real pendant are not simulated.
 - Only one Pendant Lab tab drives the pendant at a time; a newer tab replaces the older one.
+- Reloading the Lab page (or a hot reload, or Reset) does **not** break the phone's link: the page reconnects to the
+  bridge by itself, the bridge hands it the phone's link and the control/command writes that arrived meanwhile, and the
+  pendant says HELLO again (the app then sets its clock again). Microphone frames that cannot go out within ~15 ms are
+  dropped (stale audio); events, control and status are never dropped quickly.
+- Keep the Lab in its own window if you can. In a background tab it still keeps real time (a worker drives its
+  clock), but the browser may still slow other work on the page.
 - Only local pages (`localhost`, `127.0.0.1`) may connect, unless you add `--allow-origin`.
 
 Tests: `tests/host/test_ble_bridge.py` (bridge with a fake radio) and `tests/web/pendant_bridge.test.ts`

@@ -47,6 +47,11 @@ export class SpeechToText {
   private carry = '';
   private wantRun = false;
   private lastWake = 0;
+  /**
+   * The result (index in the recogniser's session) that already fired. Chrome sends the same result again and again
+   * while it grows ("hey svaraa" -> "hey svaraa what's the weather" -> final): it must wake the pendant only once.
+   */
+  private firedResult = -1;
 
   static supported(): boolean {
     return !!ctor();
@@ -94,6 +99,7 @@ export class SpeechToText {
     const C = ctor();
     if (!C) return;
     const rec = new C();
+    this.firedResult = -1; // result indexes start again in a new session
     rec.lang = this.lang;
     rec.continuous = true;
     rec.interimResults = true;
@@ -105,8 +111,9 @@ export class SpeechToText {
         if (!this.inUtterance) {
           if (this.wakeOn) this.onHeard?.(t.trim());
           const m = this.wakeOn ? WAKE_RE.exec(t) : null;
-          // Interim and final results repeat the same phrase: one wake per 2.5 s.
-          if (m && Date.now() - this.lastWake > 2500) {
+          // One wake per result (it repeats as it grows), and at most one per 2.5 s across results.
+          if (m && i !== this.firedResult && Date.now() - this.lastWake > 2500) {
+            this.firedResult = i;
             this.lastWake = Date.now();
             // Words after "hey svaraa" in the same breath belong to the request.
             this.carry = t.slice(m.index + m[0].length).trim();

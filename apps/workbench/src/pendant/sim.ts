@@ -39,6 +39,8 @@ import { sha256, toHexString } from './sha256';
 import { REST, TRACES, type MotionTrace, type Sample } from './traces';
 
 export const STEP_MS = 20;
+/** Most real time one tick replays after a gap (a hidden page, a laptop that slept). */
+const MAX_CATCH_UP_MS = 10 * 60_000;
 export const DEVICE_ID = 'svp-sim-2041';
 const SIM_SIG = 'sim-ed25519:lab-only-not-a-real-signature';
 const WEARER = 'Amma';
@@ -226,7 +228,7 @@ export class PendantSim {
   speed = 1;
   paused = false;
   flashMb = 16;
-  private loop?: number;
+  private loop?: { stop(): void };
   private lastReal = 0;
   private listeners = new Set<() => void>();
   private snapshotCache?: SimSnapshot;
@@ -345,11 +347,19 @@ export class PendantSim {
     if (this.phoneMode === 'virtual') {
       this.setInRange(true);
     } else {
+      // The phone is still connected to the bridge (a reset does not drop the radio here): link the new pendant to it
+      // straight away, as if the phone had just connected. Its HELLO tells the app to set the clock again.
+      const mtu = this.real.linked ? this.real.mtu : 0;
       this.real.linked = false;
       this.phoneCmds = new Reassembler();
       this.rxPcm = [];
       if (this.bridge && !this.bridge.radioOn) this.bridge.radio(true);
-      this.note('🔵 Pendant restarted: connect again from the phone app (the bridge keeps advertising).');
+      if (mtu && this.bridge?.state === 'open') {
+        this.note('🔵 Pendant restarted: still linked to the phone app (it gets a fresh HELLO).');
+        this.fromRealPhone(Channel.CONTROL, Uint8Array.of(Op.LINK_READY, mtu >> 8, mtu & 0xff));
+      } else {
+        this.note('🔵 Pendant restarted: waiting for the phone app (the bridge keeps advertising).');
+      }
     }
     this.touch();
   }
@@ -357,16 +367,24 @@ export class PendantSim {
   start() {
     if (this.loop) return;
     this.lastReal = performance.now();
-    this.loop = window.setInterval(() => {
+    this.loop = steadyInterval(() => {
       const real = performance.now();
-      const dt = Math.min(250, real - this.lastReal);
+      // With the real phone, catch up all of the real time that passed (a busy or hidden page ticks late), so the
+      // pendant's clock and timers keep pace with the phone; a long gap (laptop asleep) is not replayed beyond 10
+      // minutes. The virtual phone (sped up, nobody waiting on it) just skips a gap, as before.
+      let dt = Math.min(this.phoneMode === 'ble' ? MAX_CATCH_UP_MS : 250, real - this.lastReal);
       this.lastReal = real;
-      if (!this.paused) this.advance(dt * this.speed);
+      if (this.paused) return;
+      while (dt > 0) {
+        const chunk = Math.min(1000, dt);
+        this.advance(chunk * this.speed);
+        dt -= chunk;
+      }
     }, STEP_MS);
   }
 
   stop() {
-    if (this.loop) window.clearInterval(this.loop);
+    this.loop?.stop();
     this.loop = undefined;
     this.audio.dispose();
   }
@@ -641,7 +659,7 @@ export class PendantSim {
       if (this.bridge !== bridge) return;
       // A pendant that is switched off must not advertise, even if the bridge was (re)started meanwhile.
       if (bridge.state === 'open' && bridge.radioOn && this.stateNow().power === 'off') bridge.radio(false);
-      if (bridge.state === 'closed' && this.real.linked) this.realPhoneGone('bridge closed');
+      if (bridge.state === 'closed' && this.real.linked) this.realPhoneGone('bridge connection lost; reconnecting, the phone\'s link comes back with it');
       this.touch();
     };
     bridge.connect();
@@ -669,6 +687,10 @@ export class PendantSim {
     this.real.linked = false;
     this.core.link(false, this.now);
     this.flushRxAudio();
+    if (this.listening) {
+      this.listening = false;
+      void this.transcriber?.end();
+    }
     this.log({ who: 'phone', title: `📵 Real phone link down (${why}): the pendant queues its events` });
     this.drain();
     this.touch();
@@ -678,6 +700,8 @@ export class PendantSim {
   private fromRealPhone(ch: number, data: Uint8Array) {
     if (this.phoneMode !== 'ble') return;
     this.real.fromPhone++;
+    // A LINK_READY on a link that is already up: the bridge handing the link back after this page reconnected, or
+    // the phone reconnecting without us seeing it leave. Either way, start the link afresh.
     if (ch === Channel.CONTROL && data[0] === Op.LINK_READY && data.length === 3) {
       if (this.stateNow().power === 'off') {
         this.log({ who: 'phone', title: 'LINK_READY ignored: the pendant is switched off' });
@@ -740,8 +764,16 @@ export class PendantSim {
     const sent = 'sent to the real phone app';
     if (ch === Channel.CONTROL) {
       this.log({ who: 'pendant', dir: 'up', channel: 'CONTROL', title: describeControl(data), bytes: data.length, detail: sent });
-      if (data[0] === Op.WAKE_DETECTED) this.listening = true;
-      if (data[0] === Op.UTTERANCE_END) this.listening = false;
+      // The phone (and the backend) turn the audio into words; the browser recogniser must still know a request is
+      // in progress, so it stops looking for "Hey Svaraa" inside it (and shows what it hears as a caption).
+      if (data[0] === Op.WAKE_DETECTED) {
+        this.listening = true;
+        this.transcriber?.begin();
+      }
+      if (data[0] === Op.UTTERANCE_END) {
+        this.listening = false;
+        void this.transcriber?.end();
+      }
     } else if (ch === Channel.STATUS) {
       try {
         this.status = decodeStatus(data);
@@ -1515,4 +1547,29 @@ export class PendantSim {
     };
     return this.snapshotCache;
   }
+}
+
+/**
+ * A timer that keeps its pace in a background tab. Browsers slow page timers down to once a second (or once a minute)
+ * when the tab is hidden; a timer in a worker is not slowed that way, so it drives the pendant instead. Falls back to a
+ * normal interval where there are no workers (tests in Node).
+ */
+function steadyInterval(fn: () => void, ms: number): { stop(): void } {
+  if (typeof Worker !== 'undefined' && typeof Blob !== 'undefined' && typeof URL?.createObjectURL === 'function') {
+    try {
+      const url = URL.createObjectURL(new Blob([`setInterval(() => postMessage(0), ${ms});`], { type: 'text/javascript' }));
+      const worker = new Worker(url);
+      worker.onmessage = () => fn();
+      return {
+        stop: () => {
+          worker.terminate();
+          URL.revokeObjectURL(url);
+        },
+      };
+    } catch {
+      // Workers not allowed here (page policy): use a normal interval.
+    }
+  }
+  const id = setInterval(fn, ms);
+  return { stop: () => clearInterval(id) };
 }

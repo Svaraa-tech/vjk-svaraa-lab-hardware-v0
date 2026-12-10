@@ -6,6 +6,8 @@ import { SpeechToText, WAKE_RE } from "../../pendant/speech";
 
 /** Audio from before the detection that the pendant sends first: covers the browser detector's latency. */
 const WAKE_PREROLL_MS = 1500;
+/** After the pendant stops listening or speaking, the browser may still report what it heard (about 1 s late). */
+const WAKE_ECHO_GUARD_MS = 1500;
 
 const kb = (b: number) => (b >= 1024 * 1024 ? `${(b / 1024 / 1024).toFixed(1)} MB` : `${Math.round(b / 1024)} KB`);
 
@@ -88,6 +90,9 @@ export function VoicePanel({ sim, snap }: { sim: PendantSim; snap: SimSnapshot }
   const [lang, setLang] = useState("en-IN");
   const [interim, setInterim] = useState("");
   const [heardAsleep, setHeardAsleep] = useState("");
+  const [wakeIgnored, setWakeIgnored] = useState(false);
+  /** Until when detections are ignored: the pendant is listening or speaking, or has just finished. */
+  const busyUntil = useRef(0);
   const [level, setLevel] = useState(-90);
   const [err, setErr] = useState<string | null>(null);
   const sttOk = SpeechToText.supported();
@@ -113,7 +118,17 @@ export function VoicePanel({ sim, snap }: { sim: PendantSim; snap: SimSnapshot }
       const s = new SpeechToText();
       s.onText = (t) => setInterim(t);
       // The browser hears the wake word ~1 s late, so the pendant sends 1.5 s of its buffer first.
-      s.onWake = () => sim.wakeWord("browser speech recognition", WAKE_PREROLL_MS);
+      s.onWake = () => {
+        // The real pendant cannot hear "Hey Svaraa" while it listens or speaks (its mic is closed while the speaker
+        // plays). Here the reply comes out of the laptop speakers and the browser hears it, so a reply that says
+        // "Svaraa" would wake the pendant again: ignore detections then, and for a moment after.
+        if (Date.now() < busyUntil.current || sim.snapshot().state.voice !== "idle") {
+          setWakeIgnored(true);
+          return;
+        }
+        setWakeIgnored(false);
+        sim.wakeWord("browser speech recognition", WAKE_PREROLL_MS);
+      };
       s.onHeard = (t) => setHeardAsleep(t);
       s.onError = (m) => setErr(m);
       stt.current = s;
@@ -164,6 +179,7 @@ export function VoicePanel({ sim, snap }: { sim: PendantSim; snap: SimSnapshot }
 
   const st = snap.state;
   const u = snap.lastUtterance;
+  if (st.voice !== "idle") busyUntil.current = Date.now() + WAKE_ECHO_GUARD_MS;
   const pct = Math.max(0, Math.min(100, ((level + 70) / 60) * 100));
 
   return (
@@ -227,7 +243,12 @@ export function VoicePanel({ sim, snap }: { sim: PendantSim; snap: SimSnapshot }
           Detector heard:{" "}
           {heardAsleep ? (
             <>
-              “{heardAsleep}” {WAKE_RE.test(heardAsleep) ? "✅ wake word" : "— not the wake word"}
+              “{heardAsleep}”{" "}
+              {!WAKE_RE.test(heardAsleep)
+                ? "— not the wake word"
+                : wakeIgnored
+                  ? "— ignored: the pendant was listening or speaking (its own voice)"
+                  : "✅ wake word"}
             </>
           ) : (
             "nothing yet (if this stays empty while you talk, Chrome isn't getting your voice: check the mic permission)"

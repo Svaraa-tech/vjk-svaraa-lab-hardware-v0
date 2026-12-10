@@ -9,6 +9,9 @@ export const DEFAULT_BRIDGE_URL = 'ws://127.0.0.1:8765';
 export type BridgeState = 'connecting' | 'open' | 'closed';
 export type BridgeInfo = { name: string; platform: string; pair: boolean; protocol: number };
 
+/** Waits between reconnect attempts after the bridge connection drops (it reconnects until close() is called). */
+export const RECONNECT_MS = [500, 1000, 2000, 5000];
+
 /** The subset of the browser WebSocket the client needs (tests pass a fake). */
 export type SocketLike = {
   send(data: string): void;
@@ -36,6 +39,9 @@ export class BleBridgeClient {
   onChange?: () => void;
   private ws: SocketLike | null = null;
   private closedByUs = false;
+  /** Reconnect attempts since the connection was last open. */
+  attempts = 0;
+  private retry?: ReturnType<typeof setTimeout>;
 
   constructor(
     readonly url = DEFAULT_BRIDGE_URL,
@@ -56,6 +62,8 @@ export class BleBridgeClient {
     this.ws = ws;
     ws.onopen = () => {
       this.state = 'open';
+      this.attempts = 0;
+      this.error = '';
       this.onChange?.();
     };
     ws.onerror = () => {
@@ -68,6 +76,9 @@ export class BleBridgeClient {
       this.radioOn = false;
       if (!this.closedByUs && !this.error) this.error = 'The bridge closed the connection.';
       this.onChange?.();
+      // Not closed on purpose (bridge restarted, laptop slept, page throttled): try again. If the phone stayed
+      // connected meanwhile, the bridge hands its link back as soon as this page reconnects.
+      if (!this.closedByUs) this.scheduleReconnect();
     };
     ws.onmessage = (ev) => {
       if (typeof ev.data !== 'string') return;
@@ -86,7 +97,17 @@ export class BleBridgeClient {
     this.sendJson({ type: 'radio', on });
   }
 
+  private scheduleReconnect() {
+    clearTimeout(this.retry);
+    const wait = RECONNECT_MS[Math.min(this.attempts, RECONNECT_MS.length - 1)];
+    this.attempts++;
+    this.retry = setTimeout(() => {
+      if (!this.closedByUs && this.state === 'closed') this.connect();
+    }, wait);
+  }
+
   close() {
+    clearTimeout(this.retry);
     this.closedByUs = true;
     const ws = this.ws;
     this.ws = null;
@@ -125,5 +146,6 @@ export class BleBridgeClient {
     this.error = error;
     this.state = 'closed';
     this.onChange?.();
+    if (!this.closedByUs) this.scheduleReconnect();
   }
 }

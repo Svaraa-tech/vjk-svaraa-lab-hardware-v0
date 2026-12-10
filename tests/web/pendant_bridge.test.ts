@@ -6,6 +6,7 @@ import type { SocketLike } from '../../apps/workbench/src/pendant/bridge';
 import { Channel, Cmd, FrameKind, Op, Reassembler, contentPacket, decodeReply, encodeCommand, eventToJson, fragment, uuidToBytes } from '../../apps/workbench/src/pendant/protocol';
 import { sha256 } from '../../apps/workbench/src/pendant/sha256';
 import { PendantSim } from '../../apps/workbench/src/pendant/sim';
+import { SpeechToText } from '../../apps/workbench/src/pendant/speech';
 
 type Msg = { type: string; ch?: number; data?: string; on?: boolean };
 const b64 = (b: Uint8Array) => btoa(String.fromCharCode(...b));
@@ -52,7 +53,7 @@ export async function bridgeChecks(): Promise<Check[]> {
   const run = (ms: number) => { for (let t = 0; t < ms; t += 1000) sim.advance(Math.min(1000, ms - t)); }; // advance() caps one call at 5 s
   let sock: FakeBridge | null = null;
   sim.useRealPhone('ws://test', () => (sock = new FakeBridge()));
-  const bridge = sock as unknown as FakeBridge;
+  let bridge = sock as unknown as FakeBridge;
   bridge.open();
   check('virtual phone is off in real-phone mode', sim.snapshot().phone.mode === 'ble' && !sim.snapshot().phone.inRange);
 
@@ -133,6 +134,25 @@ export async function bridgeChecks(): Promise<Check[]> {
   const after = events().filter((e) => e.kind === 'sos.created').length;
   check('event.receipt stops the resends', after === before, `${before} → ${after}`);
 
+  // The page loses the bridge (bridge restarted, page throttled) while the phone stays connected: the page
+  // reconnects by itself and the bridge hands the phone's link back (it replays the phone's LINK_READY).
+  const lost = bridge;
+  lost.onclose?.({});
+  check('bridge connection lost: the link is down meanwhile', !sim.snapshot().phone.real.linked);
+  await new Promise((r) => setTimeout(r, 700));
+  check('the page reconnected to the bridge by itself', (sock as unknown as FakeBridge) !== lost);
+  bridge = sock as unknown as FakeBridge;
+  bridge.open();
+  bridge.phoneWrites(Channel.CONTROL, Uint8Array.of(Op.LINK_READY, 0, 185)); // what the bridge replays
+  run(300);
+  const hellos = () => bridge.notifies(Channel.CONTROL).filter((b) => b[0] === Op.HELLO).length;
+  check('linked again without the phone reconnecting', sim.snapshot().phone.real.linked && hellos() === 1);
+
+  // Reset in real-phone mode: the phone is still connected, so the new pendant links straight away and says HELLO.
+  sim.reset();
+  run(300);
+  check('reset keeps the phone linked and sends a fresh HELLO', sim.snapshot().phone.real.linked && hellos() === 2, `${hellos()} HELLOs`);
+
   // Battery empty -> the pendant switches off -> the bridge is told to stop advertising (phone sees a disconnect).
   sim.setBattery(2);
   run(6000);
@@ -145,8 +165,69 @@ export async function bridgeChecks(): Promise<Check[]> {
   return checks;
 }
 
+/** A stand-in for Chrome's SpeechRecognition: the test pushes results the way Chrome does (one result, growing). */
+class FakeRecognition {
+  static last: FakeRecognition | null = null;
+  lang = '';
+  continuous = false;
+  interimResults = false;
+  onresult: ((e: { resultIndex: number; results: ArrayLike<{ isFinal: boolean; 0: { transcript: string }; length: number }> }) => void) | null = null;
+  onend: (() => void) | null = null;
+  onerror: ((e: { error: string }) => void) | null = null;
+  private results: { isFinal: boolean; 0: { transcript: string }; length: number }[] = [];
+  start() {
+    FakeRecognition.last = this;
+  }
+  stop() {}
+  abort() {}
+  say(index: number, transcript: string, isFinal = false) {
+    this.results[index] = { isFinal, 0: { transcript }, length: 1 };
+    this.onresult?.({ resultIndex: index, results: this.results });
+  }
+}
+
+/** The browser stand-in for the wake-word detector: one wake per "Hey Svaraa", however often Chrome repeats it. */
+export function detectorChecks(): Check[] {
+  const checks: Check[] = [];
+  const check = (name: string, ok: boolean, detail?: string) => checks.push({ name, ok, detail });
+  (globalThis as unknown as { webkitSpeechRecognition: unknown }).webkitSpeechRecognition = FakeRecognition;
+  let clock = 1_000_000;
+  const realNow = Date.now;
+  Date.now = () => clock;
+  try {
+    const s = new SpeechToText();
+    let wakes = 0;
+    s.onWake = () => wakes++;
+    s.setWake(true);
+    const rec = FakeRecognition.last!;
+    // One request, spoken over 4 s: Chrome resends the growing result, then the final one.
+    rec.say(0, 'hey');
+    rec.say(0, 'hey svaraa');
+    clock += 1500;
+    rec.say(0, 'hey svaraa what is');
+    clock += 1500;
+    rec.say(0, 'hey svaraa what is the weather');
+    clock += 1000;
+    rec.say(0, 'hey svaraa what is the weather today', true);
+    check('one "Hey Svaraa" wakes the pendant once, however long the request', wakes === 1, `${wakes} wakes`);
+    // A new request later is a new result: it wakes again.
+    clock += 5000;
+    rec.say(1, 'hey svaraa play a bhajan', true);
+    check('a second request later wakes it again', wakes === 2, `${wakes} wakes`);
+    // While a request is in progress the words belong to it, not to the detector.
+    s.beginUtterance();
+    clock += 5000;
+    rec.say(2, 'hey svaraa remind me', true);
+    check('no wake inside a request that is already being heard', wakes === 2, `${wakes} wakes`);
+    s.stop();
+  } finally {
+    Date.now = realNow;
+  }
+  return checks;
+}
+
 export async function main() {
-  const checks = await bridgeChecks();
+  const checks = [...(await bridgeChecks()), ...detectorChecks()];
   let failed = 0;
   for (const c of checks) {
     if (!c.ok) failed++;
