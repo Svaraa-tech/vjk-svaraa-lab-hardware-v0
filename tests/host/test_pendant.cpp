@@ -212,6 +212,41 @@ static std::string copy_content(Phone& ph, uint16_t tid, const std::string& id, 
 }
 static std::string state(const Pendant& p, uint64_t now) { return p.state_json(now); }
 
+// speaker.state replies (code 3): {on, reason}.
+struct SpeakerMsg { bool on = false; std::string reason; };
+static std::vector<SpeakerMsg> speaker_replies(const Phone& ph) {
+  std::vector<SpeakerMsg> out;
+  for (auto& b : ph.replies) {
+    cbor::Reader r(b.data(), b.size());
+    const size_t n = r.map();
+    int code = -1;
+    SpeakerMsg m;
+    for (size_t i = 0; i < n && r.ok; ++i) {
+      const uint64_t k = r.uint();
+      if (k == 1) code = static_cast<int>(r.uint());
+      else if (k == 2) {
+        const size_t f = r.map();
+        for (size_t j = 0; j < f && r.ok; ++j) {
+          const std::string key = r.text();
+          if (key == "on") m.on = r.boolean();
+          else if (key == "reason") m.reason = r.text();
+          else r.skip();
+        }
+      } else r.skip();
+    }
+    if (code == 3) out.push_back(m);
+  }
+  return out;
+}
+static void speaker_mode(Phone& ph, bool on) {
+  cbor::Writer b; b.map(1); b.key("on"); b.boolean(on);
+  ph.command(Cmd::SpeakerMode, b);
+}
+static bool speaker_effect(const Phone& ph, const char* onoff, const char* reason) {
+  for (auto& e : ph.effects) if (e.type == "speaker" && e.id == onoff && e.text == reason) return true;
+  return false;
+}
+
 int main() {
   // 1. Link + HELLO in the app's format.
   {
@@ -756,6 +791,112 @@ int main() {
     p.privacy(true, ph.now);
     mic(ph, 500, 9000);
     CHECK(state(p, ph.now).find("\"preroll_ms\":0") != std::string::npos);
+  }
+
+
+  // Speaker mode (speaker.mode / speaker.state): the phone's music may use the pendant's speaker over LE Audio,
+  // only on request, and the pendant takes it back for SOS, reminders, voice and gestures.
+  {
+    // Without LE Audio (the default) the answer is "unsupported" and nothing changes.
+    Pendant p(40, "svp-test");
+    p.boot(0, false);
+    Phone ph{p};
+    ph.connect();
+    speaker_mode(ph, true);
+    CHECK(!p.speaker_on());
+    CHECK(!speaker_replies(ph).empty() && !speaker_replies(ph).back().on &&
+          speaker_replies(ph).back().reason == "unsupported");
+  }
+  {
+    Pendant p(41, "svp-test");
+    p.set_le_audio(true);
+    p.boot(0, false);
+    Phone ph{p};
+    ph.connect();
+    CHECK(!p.speaker_on());  // off until the phone asks: notifications and calls stay on the phone
+
+    speaker_mode(ph, true);
+    CHECK(p.speaker_on());
+    CHECK(speaker_replies(ph).back().on && speaker_replies(ph).back().reason == "phone");
+    CHECK(speaker_effect(ph, "on", "phone"));
+    CHECK(ph.status.size() == 8 && (ph.status[2] & 64));  // STATUS flags b6
+    CHECK(state(p, ph.now).find("\"speaker\":true") != std::string::npos);
+
+    speaker_mode(ph, false);
+    CHECK(!p.speaker_on());
+    CHECK(!speaker_replies(ph).back().on && !(ph.status[2] & 64));
+
+    // "on" that is not a bool: still answered (bad_request), nothing changes.
+    {
+      const size_t before = speaker_replies(ph).size();
+      cbor::Writer bad; bad.map(1); bad.key("on"); bad.uint(1);
+      ph.command(Cmd::SpeakerMode, bad);
+      CHECK(speaker_replies(ph).size() == before + 1 && !p.speaker_on() &&
+            speaker_replies(ph).back().reason == "bad_request");
+    }
+
+    // A tap stops the music (the pendant takes the speaker back) instead of opening the microphone.
+    speaker_mode(ph, true);
+    ph.tap();
+    CHECK(!p.speaker_on());
+    CHECK(speaker_replies(ph).back().reason == "wearer_stopped");
+    CHECK(std::string(p.voice_state()) == "idle");
+
+    // Wake word: voice needs the speaker.
+    speaker_mode(ph, true);
+    p.wake_word(ph.now, 0); ph.pump();
+    CHECK(!p.speaker_on() && speaker_replies(ph).back().reason == "wake_word");
+    CHECK(std::string(p.voice_state()) == "listening");
+    speaker_mode(ph, true);  // refused while the pendant is listening
+    CHECK(!p.speaker_on() && speaker_replies(ph).back().reason == "voice");
+    p.voice_end(0, ph.now); ph.pump();
+    ph.advance(1000);
+
+    // A link loss ends it without a reply (there is nobody to tell).
+    speaker_mode(ph, true);
+    CHECK(p.speaker_on());
+    p.link(false, ph.now); ph.pump();
+    CHECK(!p.speaker_on() && speaker_effect(ph, "off", "link_lost"));
+    ph.connect();
+    CHECK(!p.speaker_on());  // a new link starts with the speaker off
+
+    // SOS owns the speaker, and music cannot take it back during the SOS.
+    speaker_mode(ph, true);
+    CHECK(p.speaker_on());
+    ph.press(4200);
+    CHECK(count_kind(ph, Kind::SosCreated) == 1);
+    CHECK(!p.speaker_on() && speaker_replies(ph).back().reason == "sos");
+    speaker_mode(ph, true);
+    CHECK(!p.speaker_on() && speaker_replies(ph).back().reason == "sos");
+  }
+  {
+    // A reminder takes the speaker for its clip; the phone asks again when the person wants.
+    Pendant p(42, "svp-test");
+    p.set_le_audio(true);
+    p.boot(0, false);
+    Phone ph{p};
+    ph.connect();
+    const uint64_t utc0 = 1'790'000'000'000ULL;
+    cbor::Writer t; t.map(1); t.key("utc_ms"); t.uint(utc0 + ph.now);
+    ph.command(Cmd::TimeSync, t);
+    cbor::Writer s;
+    s.map(2);
+    s.key("version"); s.text("v1");
+    s.key("items"); s.array(1);
+    s.map(4);
+    uint8_t rid[16] = {9, 2, 3, 4, 5, 6, 0x47, 8, 0x89, 10, 11, 12, 13, 14, 15, 16};
+    s.key("reminder_id"); s.bytes(rid, 16);
+    s.key("due_at"); s.uint(utc0 + ph.now + 3000);
+    s.key("text"); s.text("Water time.");
+    s.key("repeat_until_confirmed"); s.boolean(true);
+    ph.command(Cmd::ReminderSchedule, s);
+    speaker_mode(ph, true);
+    CHECK(p.speaker_on());
+    ph.advance(3500);
+    CHECK(count_kind(ph, Kind::ReminderFired) == 1);
+    CHECK(!p.speaker_on() && speaker_replies(ph).back().reason == "reminder");
+    speaker_mode(ph, true);  // refused while it rings
+    CHECK(!p.speaker_on() && speaker_replies(ph).back().reason == "reminder");
   }
 
   std::printf("%s: %d pendant-core checks, %d failed; software only, no hardware tested\n",

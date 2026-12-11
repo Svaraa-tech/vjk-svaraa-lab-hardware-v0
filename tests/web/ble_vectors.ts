@@ -144,6 +144,12 @@ export async function generate(): Promise<unknown> {
   command(Cmd.CONTENT_COMMIT, { transfer_id: 5 }, { transfer_id: 5 });
   collect('after content.commit');
 
+  // Music: the phone asks to use the pendant as its speaker (LE Audio media), then gives it back.
+  command(Cmd.SPEAKER_MODE, { on: true }, { on: true });
+  collect('after speaker.mode on');
+  command(Cmd.SPEAKER_MODE, { on: false }, { on: false });
+  collect('after speaker.mode off');
+
   // Wearer holds the button 4 s -> SOS.
   runTo(now + 400);
   core.button(true, now);

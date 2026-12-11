@@ -256,6 +256,7 @@ void Pendant::link(bool connected, uint64_t now) {
   if (!connected) {
     link_ready_ = false;
     mtu_ = 23;
+    set_speaker(false, "link_lost");  // never stays a speaker for a phone that is gone
     if (voice_ == Voice::Listening || voice_ == Voice::Speaking) cancel_voice(now);
     end_session("phone disconnected");
     for (auto& it : outbox_) it.sent = false;  // resend everything unconfirmed on the next link
@@ -363,6 +364,7 @@ void Pendant::wake_word(uint64_t now, uint32_t preroll_ms) {
     }
   }
   if (playing_) stop_recite("wake_word", now);
+  revoke_speaker("wake_word");
   talk(now);
   if (voice_ != Voice::Listening) { preroll_.clear(); return; }  // privacy prompt or offline note instead
   if (follow_up_ms_ && !session_) {
@@ -391,6 +393,7 @@ void Pendant::follow_up_listen(const int16_t* pcm, size_t n, uint64_t now) {
   if (!session_) return;
   if (!linked()) { end_session("phone disconnected"); return; }
   if (playing_) { end_session("bhajan playing"); return; }
+  if (speaker_) { end_session("speaker mode"); return; }  // the phone's music on our speaker is not the wearer
   if (sos_busy()) { end_session("SOS / fall check"); return; }
   if (power_ != Power::Active) { end_session("pendant resting / switching off"); return; }
   if (now < quiet_until_) return;
@@ -537,6 +540,7 @@ void Pendant::begin_power_off(const char* reason, const std::string& by, uint64_
   if (power_ == Power::PoweringOff || power_ == Power::Off) return;
   off_reason_ = reason;
   if (playing_) stop_recite("power_off", now);
+  revoke_speaker("power_off");
   cancel_voice(now);
   set_buzzer(false);
   power_ = Power::PoweringOff;
@@ -666,7 +670,7 @@ void Pendant::tick(uint64_t now) {
   // Resting: nobody has moved the pendant for 30 min (on a table, or a very still sleeper). Fall
   // detection, the button and reminders keep working; LEDs stay dark and heartbeats slow down.
   if (power_ == Power::Active && !charging_ && now - last_motion_ >= kRestAfterMs && voice_ == Voice::Idle &&
-      !playing_ && !sos_busy() && uploads_.empty() && downloads_.empty()) {
+      !playing_ && !speaker_ && !sos_busy() && uploads_.empty() && downloads_.empty()) {
     power_ = Power::Resting;
     log("resting: no movement for 30 min (low-power mode)");
   }
@@ -720,6 +724,7 @@ void Pendant::on_gesture(Gesture g, uint64_t now) {
       return;
     }
     if (playing_) { stop_recite("wearer_stopped", now); return; }
+    if (speaker_) { revoke_speaker("wearer_stopped"); return; }  // a tap stops the phone's music first
     talk(now);
     return;
   }
@@ -744,6 +749,7 @@ void Pendant::on_gesture(Gesture g, uint64_t now) {
       return;
     }
     if (playing_) { stop_recite("wearer_stopped", now); return; }
+    if (speaker_) { revoke_speaker("wearer_stopped"); return; }
     for (const auto& it : flash_.items()) {
       if (it.part == Part::Library && it.complete) { play_track({it.id, it.title}, now); return; }
     }
@@ -762,6 +768,7 @@ void Pendant::after_sos_start(uint32_t actions, const Uuid& inc, const char* tri
   sos_started_ = now;
   ack_by_.clear();
   if (playing_) stop_recite("sos", now);
+  revoke_speaker("sos");  // SOS owns the speaker
   cancel_voice(now);
   reminder_window_at_ = 0;
   if (power_ == Power::PoweringOff && off_reason_ != "battery_empty") { power_ = Power::Active; log("power-off cancelled: SOS"); }
@@ -799,6 +806,7 @@ void Pendant::on_fall(uint64_t now) {
   fall_id_ = new_uuid();
   fall_prompt_at_ = now;  // tick() speaks the prompt now and every 7 s
   if (playing_) stop_recite("fall_check", now);
+  revoke_speaker("fall_check");
   cancel_voice(now);
   reminder_window_at_ = 0;
   const FallFeatures& f = last_fall_;
@@ -823,6 +831,7 @@ void Pendant::ring(Reminder& r, uint64_t now) {
   r.st = Reminder::St::Ringing;
   r.ring_started = now;
   ++r.attempts;
+  revoke_speaker("reminder");  // the clip needs the speaker; the phone resumes when the person wants
   if (playing_ && !paused_for_reminder_) {
     paused_for_reminder_ = true;
     effects_.push_back({"pause", track_.id, ""});
@@ -889,6 +898,7 @@ void Pendant::play_track(const Track& t, uint64_t now) {
     return;
   }
   if (playing_) stop_recite("replaced", now);
+  revoke_speaker("replaced");
   playing_ = true;
   track_ = {item->id, item->title};
   track_started_ = now;
@@ -908,6 +918,28 @@ void Pendant::stop_recite(const char* reason, uint64_t now) {
   w.key("duration_ms"); w.uint(now - track_started_);
   w.key("end_reason"); w.text(reason);
   emit(Kind::ReciteSession, w.out, now, false);
+}
+
+void Pendant::set_speaker(bool on, const char* reason) {
+  if (on == speaker_) return;
+  speaker_ = on;
+  effects_.push_back({"speaker", on ? "on" : "off", reason});
+  log(std::string("speaker mode ") + (on ? "on: the phone may stream music here" : "off") + " (" + reason + ")");
+  notify_status(false);
+}
+
+void Pendant::speaker_reply(const char* reason) {
+  cbor::Writer w;
+  w.map(2);
+  w.key("on"); w.boolean(speaker_);
+  w.key("reason"); w.text(reason);
+  send_reply(Reply::SpeakerState, w.out);
+}
+
+void Pendant::revoke_speaker(const char* reason) {
+  if (!speaker_) return;
+  set_speaker(false, reason);
+  speaker_reply(reason);
 }
 
 void Pendant::talk(uint64_t now) {
@@ -998,6 +1030,7 @@ void Pendant::on_command(const ble::Reassembler::Message& m, uint64_t now) {
   bool have_uuid = false;
   uint64_t num = 0, revision = 0, due = 0, tid = 0, size = 0, duration = 0;
   int64_t follow_up = -1;
+  bool on = false, have_on = false;
   std::array<uint8_t, 32> sha{};
   bool have_sha = false;
   std::vector<Reminder> items;
@@ -1007,6 +1040,9 @@ void Pendant::on_command(const ble::Reassembler::Message& m, uint64_t now) {
     const std::string key = b.text();
     if (key == "utc_ms" || key == "volume_max") num = b.uint();
     else if (key == "follow_up_ms") follow_up = static_cast<int64_t>(b.uint());
+    else if (key == "on") {  // not a bool: skipped, so speaker.mode still gets its "bad_request" answer
+      if (b.peek() == cbor::Type::Bool) { on = b.boolean(); have_on = true; } else b.skip();
+    }
     else if (key == "revision") revision = b.uint();
     else if (key == "due_at") due = b.uint();
     else if (key == "by") by = b.text();
@@ -1201,6 +1237,24 @@ void Pendant::on_command(const ble::Reassembler::Message& m, uint64_t now) {
       break;
     }
     case Cmd::ContentList: send_inventory(); break;
+    case Cmd::SpeakerMode: {
+      // The phone asks to stream music to the pendant (on) or is done (off). Always answered with speaker.state.
+      if (!have_on) { log("speaker.mode: no 'on'"); speaker_reply("bad_request"); break; }
+      if (!on) { set_speaker(false, "phone"); speaker_reply("phone"); break; }
+      bool ringing = false;
+      for (const auto& r : reminders_) ringing = ringing || r.st == Reminder::St::Ringing;
+      const char* refused = !le_audio_ ? "unsupported"
+                          : sos_busy() ? "sos"
+                          : ringing ? "reminder"
+                          : voice_ != Voice::Idle ? "voice"
+                          : power_ == Power::PoweringOff ? "power_off"
+                          : nullptr;
+      if (refused) { log(std::string("speaker.mode on refused: ") + refused); speaker_reply(refused); break; }
+      if (playing_) stop_recite("replaced", now);  // the phone's music replaces a bhajan from flash
+      set_speaker(true, "phone");
+      speaker_reply("phone");
+      break;
+    }
     case Cmd::NoteFetch: {
       const std::string nid = have_uuid ? uuid_str(u) : "";
       const StoredItem* it = nid.empty() ? nullptr : flash_.find(nid);
@@ -1403,7 +1457,7 @@ void Pendant::notify_status(bool force) {
       static_cast<uint8_t>(battery_ < 0 ? 255 : static_cast<int>(std::lround(battery_))),
       static_cast<uint8_t>((charging_ ? 1 : 0) | (privacy_ ? 2 : 0) | (low_battery_warned_ ? 4 : 0) |
                            (utc_known_ ? 8 : 0) | (playing_ ? 16 : 0) |
-                           (!downloads_.empty() || !uploads_.empty() ? 32 : 0)),
+                           (!downloads_.empty() || !uploads_.empty() ? 32 : 0) | (speaker_ ? 64 : 0)),
       static_cast<uint8_t>(s.phase),
       static_cast<uint8_t>(s.mode),
       static_cast<uint8_t>(outbox_.size() > 255 ? 255 : outbox_.size()),
@@ -1575,6 +1629,7 @@ std::string Pendant::state_json(uint64_t now) const {
   }
   o += "]}";
   o += ",\"buzzer\":"; o += buzzer_ ? "true" : "false";
+  o += ",\"speaker\":"; o += speaker_ ? "true" : "false";
   o += ",\"hold_progress\":" + std::to_string(button_.hold_progress(now));
   o += ",\"privacy\":"; o += privacy_ ? "true" : "false";
   o += ",\"battery\":" + (battery_ < 0 ? std::string("null") : std::to_string(battery_));

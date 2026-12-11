@@ -197,6 +197,7 @@ CBOR map `{1: code, 2: body (text keys), 3: signature}`. Key 3 and frame kind 2 
 | 16 | `note.delete` | no | `note_id` — only after the backend stored the audio |
 | 17 | `power.off` | **yes** | `by` — storage/shipping mode; **refused during an SOS or fall check** |
 | 18 | `content.list` | no | — (pendant answers with the inventory reply) |
+| 19 | `speaker.mode` | no | `on` (bool) — the phone wants to stream music to the pendant's speaker over LE Audio (`true`) or is done (`false`). Always answered with `speaker.state` (§6). See §6.5 |
 
 ¹ Should become signed on hardware: they change what the pendant does without the wearer.
 
@@ -224,6 +225,7 @@ forwarded to the backend. CBOR `{1: code, 2: body}`:
 |---|---|---|
 | 1 | `content.result` | `transfer_id`, `content_id`, `result`, `bytes`, optional `detail` |
 | 2 | `content.inventory` | `flash_bytes`, `partitions: [{name, size, used}]`, `items: [{content_id, kind, title, bytes, duration_ms, complete, factory}]` |
+| 3 | `speaker.state` | `on` (bool), `reason` — the answer to `speaker.mode`, and sent unasked when the pendant takes the speaker back (§6.5) |
 
 `result` values: `ready` (send data; `bytes` = offset to start from, non-zero when resuming), `already_stored`, `stored`,
 `no_space` (`bytes` = free space), `hash_mismatch`, `incomplete`, `bad_offset` (`bytes` = where to continue),
@@ -284,12 +286,41 @@ phone:   checks SHA-256, uploads the audio to the backend (transcription happens
 Notes are stored as **audio, never transcribed on the pendant**. Retention of audio vs transcript on the backend is a
 privacy/consent decision (pending).
 
+### 6.5 Speaker mode: the phone's music on the pendant (LE Audio)
+
+The pendant is also a **Bluetooth LE Audio speaker** (nRF5340: BAP unicast server, PACS, LC3), so the phone's own audio
+system can play music on it, from Svaraa's library or any other app. It accepts phone audio **only while the app asks for
+it**, so calls, notifications and other sounds stay on the phone the rest of the time:
+
+- PACS *available* sink contexts are **none** by default. `speaker.mode {on: true}` makes **Media** available; the phone
+  routes music to the pendant. `speaker.mode {on: false}`, a link loss, or the pendant taking the speaker back makes
+  them none again. *Supported* contexts are left as the nRF Audio app sets them (all contexts).
+- The phone pairs (bonds) the pendant once: LE Audio needs an encrypted, bonded link. Every Svaraa characteristic
+  requires encryption, so the first subscription starts the OS pairing dialog. Same link for our GATT service and
+  the audio stream.
+- **The pendant takes the speaker back** (and sends `speaker.state {on: false, reason}`) for: `sos` (SOS and its alarm),
+  `fall_check`, `reminder` (a reminder rings), `wake_word` (voice needs the speaker), `wearer_stopped` (a tap or
+  double-tap stops the music, as for a bhajan), `replaced` (a bhajan from flash starts), `power_off`. After a link loss
+  it is off with no reply (`link_lost`). It never turns itself back on: the phone asks again when the person wants.
+- **Refused** (`speaker.state {on: false}` with the reason) while an SOS or fall check is active (`sos`), a reminder
+  rings (`reminder`), the microphone is open or the pendant speaks (`voice`), it is switching off (`power_off`), or
+  the build has no LE Audio (`unsupported`; the phone keeps music on its own speaker). A body without a boolean
+  `on` is answered `speaker.state {on: <current>, reason: "bad_request"}` and changes nothing.
+- While speaker mode is on the pendant does not enter resting mode and ends a hands-free follow-up session (the
+  music is not the wearer speaking).
+- Accepting stops a bhajan playing from flash. Speaker mode is not a bhajan: no `recite.session` event.
+
+The simulators (Lab tab, host tests) accept `speaker.mode` like the nRF5340 but are not Bluetooth speakers, so the music
+stays on the phone there. How a phone reacts when Media stops being available mid-song (pause, move to the phone's
+speaker) is **to be measured** on the nRF5340 Audio DK with real phones.
+
 ## 7. STATUS (8 bytes, read + notify on change)
 
 ```
 [0] version = 1
 [1] battery %  (255 = unknown)
-[2] flags: b0 charging, b1 privacy on, b2 low battery (≤ 10 %), b3 trusted time, b4 bhajan playing, b5 content transfer
+[2] flags: b0 charging, b1 privacy on, b2 low battery (≤ 10 %), b3 trusted time, b4 bhajan playing, b5 content transfer,
+          b6 speaker mode (the phone may stream music, §6.5)
 [3] SOS phase: 0 ready, 1 fall check, 2 pending, 3 server accepted, 4 human ack, 5 resolved
 [4] mode: 0 live, 1 drill
 [5] events waiting in the outbox (0–255)
@@ -379,3 +410,6 @@ a4 …` = `content.result stored`).
 - Backend endpoints for voice-note audio upload and for rendering reminder clips (TTS), and their retention rules.
 - Wake-word detector hardware and its battery cost (§2.2).
 - Raw sensor windows: **not planned** (decided 2026-11-21).
+- Speaker mode on hardware (§6.5): phone behaviour when Media becomes unavailable mid-stream, mixing the pendant's own
+  sounds (prompts, reminder clips) with an LE Audio stream, and the battery cost of streaming. Firmware:
+  `firmware/ncs/svaraa_pendant`.

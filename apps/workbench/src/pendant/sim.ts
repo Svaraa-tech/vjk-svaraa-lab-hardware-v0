@@ -853,6 +853,16 @@ export class PendantSim {
       case 'stop':
         this.audio.stop();
         break;
+      case 'speaker':
+        // speaker.mode: on the nRF5340 this switches LE Audio media on or off, so the phone streams its music to the
+        // pendant's speaker. This tab is not a Bluetooth speaker, so the music stays on the phone here.
+        this.log({
+          who: 'pendant',
+          title: e.id === 'on'
+            ? '🔈 Speaker mode on: the phone may stream music here (LE Audio on hardware; this tab keeps it on the phone)'
+            : `🔇 Speaker mode off (${e.text})`,
+        });
+        break;
       case 'buzzer':
         this.audio.setBuzzer(e.id === 'on');
         break;

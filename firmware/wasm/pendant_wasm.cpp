@@ -32,6 +32,9 @@ extern "C" {
 EMSCRIPTEN_KEEPALIVE void pd_init(double seed, const char* device_id, double now, int button_down, int flash_mb) {
   g = std::make_unique<Pendant>(static_cast<uint64_t>(seed), device_id ? device_id : "svp-sim",
                                 static_cast<uint32_t>(flash_mb > 0 ? flash_mb : 16));
+  // The Lab pendant stands in for the nRF5340, which can be an LE Audio speaker: speaker.mode is accepted, so the
+  // app's flow can be tried. The tab itself is not a Bluetooth speaker; the phone keeps the sound (see sim.ts).
+  g->set_le_audio(true);
   g->boot(ms(now), button_down != 0);
 }
 EMSCRIPTEN_KEEPALIVE void pd_tick(double now) { if (g) g->tick(ms(now)); }
