@@ -8,7 +8,7 @@ import { sha256 } from '../../apps/workbench/src/pendant/sha256';
 import { PendantSim } from '../../apps/workbench/src/pendant/sim';
 import { SpeechToText } from '../../apps/workbench/src/pendant/speech';
 
-type Msg = { type: string; ch?: number; data?: string; on?: boolean };
+type Msg = { type: string; ch?: number; data?: string; on?: boolean; reason?: string };
 const b64 = (b: Uint8Array) => btoa(String.fromCharCode(...b));
 const unb64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 
@@ -25,10 +25,10 @@ class FakeBridge implements SocketLike {
   close() {
     this.closed = true;
   }
-  /** The bridge accepted the tab. */
+  /** The bridge accepted the tab (a Windows bridge that can be the phone's speaker). */
   open() {
     this.onopen?.({});
-    this.deliver({ type: 'bridge', protocol: 1, name: 'Svaraa-SIM', platform: 'test', pair: false });
+    this.deliver({ type: 'bridge', protocol: 1, name: 'Svaraa-SIM', platform: 'test', pair: false, speaker: 'a2dp' });
     this.deliver({ type: 'radio', on: true });
   }
   deliver(msg: unknown) {
@@ -72,6 +72,29 @@ export async function bridgeChecks(): Promise<Check[]> {
   command(Cmd.TIME_SYNC, { utc_ms: Date.UTC(2026, 11, 4, 9, 0, 0) });
   run(500);
   check('STATUS notified to the phone', bridge.notifies(Channel.STATUS).length > 0);
+
+  // WB-046: speaker mode from the real app makes the bridge open this computer as the phone's speaker; the pendant
+  // taking the speaker back (a tap) closes it, with the reason.
+  const speakerMsgs = () => bridge.sent.filter((m) => m.type === 'speaker');
+  check('bridge info says this computer can be the speaker', sim.snapshot().phone.bridge?.info?.speaker === 'a2dp');
+  command(Cmd.SPEAKER_MODE, { on: true });
+  run(200);
+  check('speaker.mode on asks the bridge to open the speaker', speakerMsgs().length === 1 && speakerMsgs()[0].on === true,
+    JSON.stringify(speakerMsgs()));
+  bridge.deliver({ type: 'speaker', on: true, state: 'open', detail: 'Test Phone' });
+  check('the bridge\'s answer is logged', sim.snapshot().timeline.some((t) => t.title.includes('Test Phone\'s Bluetooth speaker')));
+  sim.button(true);
+  run(150);
+  sim.button(false);
+  run(1500);
+  const back = speakerMsgs()[1];
+  check('a tap takes the speaker back and closes it on the bridge (wearer_stopped)',
+    back?.on === false && back.reason === 'wearer_stopped', JSON.stringify(speakerMsgs()));
+  command(Cmd.SPEAKER_MODE, { on: false });
+  run(200);
+  check('speaker.mode off while already off asks nothing more of the bridge', speakerMsgs().length === 2, JSON.stringify(speakerMsgs()));
+  bridge.deliver({ type: 'speaker', on: false, state: 'error', detail: 'no paired phone' });
+  check('a bridge error is shown, not hidden', sim.snapshot().timeline.some((t) => t.title.includes('Could not make this computer') && t.title.includes('no paired phone')));
 
   const events = () => {
     const asm = new Reassembler();

@@ -34,7 +34,7 @@ export function PhoneLinkPanel({ sim, snap }: { sim: PendantSim; snap: SimSnapsh
     : b.state === "connecting"
       ? `Connecting to the bridge at ${b.url}…`
       : b.state === "open"
-        ? `Bridge connected${b.info ? ` (${b.info.platform})` : ""} · ${b.radioOn ? `advertising as “${b.info?.name ?? "?"}”` : "not advertising"}${b.info?.pair ? " · pairing required" : ""}`
+        ? `Bridge connected${b.info ? ` (${b.info.platform})` : ""} · ${b.radioOn ? `advertising as “${b.info?.name ?? "?"}”` : "not advertising"}${b.info?.pair ? " · pairing required" : ""}${b.info?.speaker === "a2dp" ? " · speaker mode plays on this computer (A2DP)" : ""}`
         : `Bridge not connected. ${b.error}`;
 
   return (

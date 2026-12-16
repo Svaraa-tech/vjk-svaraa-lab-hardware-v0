@@ -2,3 +2,13 @@
 bless==0.2.6
 bleak==0.22.3
 websockets>=13.0
+
+# --- Windows only. Use Python 3.11 there: bleak-winrt (needed by bless 0.2.6) has no build for 3.12+.
+bleak-winrt==1.2.0; platform_system == "Windows"
+# bless 0.2.6 imports pysetupdi on Windows but does not install it, and it is not on PyPI. Pinned commit.
+pysetupdi @ git+https://github.com/gwangyi/pysetupdi@4b48c1da115f571e82876ee7659e78ec4d1e2ae9 ; platform_system == "Windows"
+# Laptop as the phone's speaker in speaker mode (speaker.py, A2DP sink via AudioPlaybackConnection).
+winrt-runtime==4.2.1; platform_system == "Windows"
+winrt-Windows.Media.Audio==4!10.0.28000.3231; platform_system == "Windows"
+winrt-Windows.Devices.Enumeration==4!10.0.28000.3231; platform_system == "Windows"
+winrt-Windows.Foundation==4!10.0.28000.3231; platform_system == "Windows"

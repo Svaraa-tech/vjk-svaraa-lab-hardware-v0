@@ -13,11 +13,19 @@ All pendant behaviour — SOS, reminders, microphone, flash, LEDs — runs in th
 C++ core that is built for the nRF5340. Nothing here interprets the protocol beyond logging.
 
 WebSocket messages (JSON text, one per message; `data` is base64):
-  bridge -> tab : {"type": "bridge", "protocol": 1, "name", "platform", "pair"}       on connect
+  bridge -> tab : {"type": "bridge", "protocol": 1, "name", "platform", "pair", "speaker"} on connect
+                                                                         (speaker: "a2dp" | "none")
                   {"type": "write", "ch": 1..7, "data"}                                  phone wrote a characteristic
                   {"type": "radio", "on": bool, "error"?}                                advertising started/stopped
+                  {"type": "speaker", "on": bool, "state", "detail"?}                    open | closed | unsupported | error
   tab -> bridge : {"type": "notify", "ch": 1..7, "data"}                               send to the phone
                   {"type": "radio", "on": bool}                                          pendant powered off / on
+                  {"type": "speaker", "on": bool, "reason"}                              speaker mode changed (WB-046)
+The speaker messages are additive: an older bridge ignores them, an older tab never sends them.
+
+Speaker (speaker.py): while speaker mode is on, this computer is the phone's Bluetooth speaker (Windows: A2DP sink).
+It closes when speaker mode goes off, when the radio stops, and when the tab goes away (a reloaded pendant starts
+with speaker mode off).
 
 Limits (stated, not hidden): bless cannot report connects/disconnects or the negotiated MTU on every OS, so the
 phone's LINK_READY write marks "linked" (as with the Python audio simulator). Stopping the radio (pendant
@@ -43,7 +51,12 @@ import re
 import sys
 from collections import deque
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
+
+if str(Path(__file__).resolve().parent) not in sys.path:   # speaker.py next to this file, also when loaded by path
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from speaker import SpeakerBackend, WindowsA2dpSpeaker, make_speaker  # noqa: E402
 
 BRIDGE_PROTOCOL = 1
 
@@ -119,10 +132,16 @@ def b64(data: bytes) -> str:
 
 class Bridge:
     def __init__(self, name: str, pair: bool = False, server_factory: ServerFactory | None = None,
-                 enums: Callable[[], tuple[Any, Any]] | None = None, verbose: bool = False):
+                 enums: Callable[[], tuple[Any, Any]] | None = None, verbose: bool = False,
+                 speaker: SpeakerBackend | None = None):
         self.name = name
         self.pair = pair
         self.verbose = verbose
+        self.speaker = speaker or SpeakerBackend()
+        # Speaker changes run in order, off the message loop: opening can take seconds, and an SOS notify must not
+        # wait behind it.
+        self._speaker_lock = asyncio.Lock()
+        self._speaker_tasks: set[asyncio.Task[None]] = set()
         self._factory = server_factory or _bless_server
         self._enums = enums or _bless_enums
         self.server: Any = None
@@ -148,7 +167,12 @@ class Bridge:
         self.server = self._factory(self.name, self.loop)
         self.server.read_request_func = self._on_read
         self.server.write_request_func = self._on_write
-        await self._add_gatt()
+        try:
+            await self._add_gatt()
+        except AttributeError as e:
+            # bless on Windows: GattServiceProvider.create fails (no provider) when Bluetooth is off.
+            raise RuntimeError("could not create the pendant's Bluetooth service. Is Bluetooth on (Windows: Settings > "
+                               f"Bluetooth & devices)? ({e})") from e
         if await self.server.start() is False:
             raise RuntimeError("could not start BLE advertising. Is Bluetooth on, and is this terminal allowed to "
                                "use it (macOS: System Settings > Privacy & Security > Bluetooth)?")
@@ -161,6 +185,7 @@ class Bridge:
         self.radio_on = False
         self.phone_link = None      # the phone is disconnected now
         self._pending.clear()
+        self.set_speaker(False, "radio_off")
         try:
             await self.server.stop()
         except Exception:  # noqa: BLE001 — stopping; nothing useful to do with a failure
@@ -267,10 +292,43 @@ class Bridge:
                 else:
                     await self.stop_radio()
                     self._send({"type": "radio", "on": False})
+            elif kind == "speaker":
+                on = msg["on"]
+                if not isinstance(on, bool):
+                    raise TypeError("speaker: 'on' must be a boolean")
+                self.set_speaker(on, str(msg.get("reason", "")), report=True)
             else:
                 log.debug("ignoring message type %r", kind)
         except (ValueError, KeyError, TypeError) as e:
             log.warning("ignoring malformed message from the tab: %s", e)
+
+    # ------------------------------------------------------------------ speaker (this computer as the phone's speaker)
+
+    def set_speaker(self, on: bool, reason: str, report: bool = False) -> None:
+        """Open or close the speaker in the background, in the order asked. report: answer the tab with the result.
+        Closing a speaker that is not open, unasked (radio off, tab gone), does nothing."""
+        if not on and not report and not self.speaker.is_open:
+            return
+        task = asyncio.ensure_future(self._speaker_change(on, reason, report))
+        self._speaker_tasks.add(task)
+        task.add_done_callback(self._speaker_tasks.discard)
+
+    async def _speaker_change(self, on: bool, reason: str, report: bool) -> None:
+        async with self._speaker_lock:
+            if on:
+                log.info("speaker mode on: opening this computer as the phone's speaker")
+                result = await self.speaker.open()
+            else:
+                if self.speaker.is_open:
+                    log.info("speaker mode off (%s): closing", reason or "no reason given")
+                result = await self.speaker.close()
+            if report:
+                self._send(result.message())
+
+    async def speaker_idle(self) -> None:
+        """Wait until every speaker change asked so far is done (tests, shutdown)."""
+        while self._speaker_tasks:
+            await asyncio.gather(*list(self._speaker_tasks), return_exceptions=True)
 
     # ------------------------------------------------------------------ the Pendant Lab tab (WebSocket)
 
@@ -281,7 +339,8 @@ class Bridge:
         self._out = asyncio.Queue()
         self._sender = asyncio.ensure_future(self._send_loop(ws, self._out))
         self._send({"type": "bridge", "protocol": BRIDGE_PROTOCOL, "name": self.name,
-                    "platform": f"{platform.system()} {platform.release()}", "pair": self.pair})
+                    "platform": f"{platform.system()} {platform.release()}", "pair": self.pair,
+                    "speaker": self.speaker.kind})
         self._send({"type": "radio", "on": self.radio_on})
         # The phone is still connected from before this tab: hand the link over, then what it wrote meanwhile.
         if self.radio_on and self.phone_link is not None:
@@ -297,6 +356,8 @@ class Bridge:
         self.client = None
         self._out = None
         self._sender = None
+        # The pendant that turned speaker mode on is gone; a reloaded one starts with it off.
+        self.set_speaker(False, "tab_gone")
 
     def _send(self, msg: dict[str, Any]) -> None:
         if self._out is not None:
@@ -369,7 +430,12 @@ async def run(args: argparse.Namespace) -> None:
         from websockets.asyncio.server import serve
     except ImportError as e:
         raise SystemExit("the bridge needs 'websockets' >= 13: pip install -r services/ble_bridge/requirements.txt") from e
-    bridge = Bridge(args.name, pair=args.pair, verbose=args.verbose)
+    speaker = make_speaker(args.speaker, args.speaker_device)
+    if speaker.kind == "none":
+        log.info("speaker: off (%s). Speaker mode is logged in the Lab; music stays on the phone", speaker.why)
+    else:
+        log.info("speaker: in speaker mode this computer becomes the phone's Bluetooth speaker (A2DP)")
+    bridge = Bridge(args.name, pair=args.pair, verbose=args.verbose, speaker=speaker)
     await bridge.start_radio()
     async with serve(bridge.handle_client, args.host, args.port, max_size=2**20):
         log.info("waiting for the Pendant Lab tab on ws://%s:%d", args.host, args.port)
@@ -380,6 +446,18 @@ async def run(args: argparse.Namespace) -> None:
         finally:
             stats.cancel()
             await bridge.stop_radio()
+            await bridge.speaker_idle()
+
+
+async def _list_speaker_devices() -> None:
+    try:
+        sources = await WindowsA2dpSpeaker.list_sources()
+    except ImportError as e:
+        raise SystemExit(f"listing needs Windows and the winrt packages ({e})") from e
+    if not sources:
+        print("No paired device can send audio to this computer. Pair the phone in Settings > Bluetooth & devices.")
+    for name, _ in sources:
+        print(name)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -392,9 +470,19 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--allow-origin", action="append", default=[], metavar="REGEX",
                    help="extra page origin allowed to connect, e.g. 'https://.*\\.github\\.io'")
     p.add_argument("-v", "--verbose", action="store_true", help="log every packet")
+    p.add_argument("--speaker", choices=["auto", "off"], default="auto",
+                   help="auto: on Windows, become the phone's Bluetooth speaker (A2DP) while speaker mode is on; "
+                        "off: never (default: auto)")
+    p.add_argument("--speaker-device", metavar="NAME",
+                   help="the paired phone to take audio from (part of its name); needed if several are paired")
+    p.add_argument("--list-speaker-devices", action="store_true",
+                   help="list the paired phones that can send audio to this computer, then exit")
     args = p.parse_args(argv)
     EXTRA_ORIGINS.extend(re.compile(r) for r in args.allow_origin)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
+    if args.list_speaker_devices:
+        asyncio.run(_list_speaker_devices())
+        return
     try:
         asyncio.run(run(args))
     except KeyboardInterrupt:

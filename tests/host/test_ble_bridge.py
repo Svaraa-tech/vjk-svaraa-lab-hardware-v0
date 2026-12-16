@@ -6,6 +6,7 @@ import base64
 import enum
 import importlib.util
 import json
+import sys
 import unittest
 from pathlib import Path
 
@@ -75,14 +76,40 @@ class FakeTab:
         self.got.append(json.loads(text))
 
 
-def make(pair=False):
+speaker_mod = sys.modules["speaker"]   # loaded by bridge.py from services/ble_bridge/speaker.py
+
+
+class FakeSpeaker(speaker_mod.SpeakerBackend):
+    """Stands in for the Windows A2DP sink. `hold` keeps open() waiting, like a slow Bluetooth connect."""
+    kind = "a2dp"
+
+    def __init__(self):
+        super().__init__()
+        self.calls: list[str] = []
+        self.hold: asyncio.Event | None = None
+
+    async def open(self):
+        self.calls.append("open")
+        if self.hold is not None:
+            await self.hold.wait()
+        self.is_open = True
+        return speaker_mod.SpeakerResult(True, "open", "Test Phone")
+
+    async def close(self):
+        self.calls.append("close")
+        self.is_open = False
+        return speaker_mod.SpeakerResult(False, "closed", "Test Phone")
+
+
+def make(pair=False, speaker=None):
     servers = []
 
     def factory(name, loop):
         servers.append(FakeServer(name, loop))
         return servers[-1]
 
-    return bridge_mod.Bridge("Svaraa-SIM", pair=pair, server_factory=factory, enums=lambda: (Prop, Perm)), servers
+    return bridge_mod.Bridge("Svaraa-SIM", pair=pair, server_factory=factory, enums=lambda: (Prop, Perm),
+                             speaker=speaker), servers
 
 
 async def settle():
@@ -190,6 +217,88 @@ class TestBleBridge(unittest.IsolatedAsyncioTestCase):
         await settle()
         self.assertEqual([m for m in tab.got if m["type"] == "radio"][-2:], [{"type": "radio", "on": False}, {"type": "radio", "on": True}])
         b.detach()
+
+    # ------------------------------------------------------------------ WB-046 speaker
+
+    async def test_speaker_mode_opens_and_closes_the_speaker(self):
+        spk = FakeSpeaker()
+        b, _ = make(speaker=spk)
+        await b.start_radio()
+        tab = FakeTab()
+        b.attach(tab)
+        await b.handle_message(json.dumps({"type": "speaker", "on": True, "reason": ""}))
+        await b.speaker_idle()
+        await b.handle_message(json.dumps({"type": "speaker", "on": False, "reason": "sos"}))
+        await b.speaker_idle()
+        await settle()
+        self.assertEqual(tab.got[0]["speaker"], "a2dp")
+        self.assertEqual(spk.calls, ["open", "close"])
+        answers = [m for m in tab.got if m["type"] == "speaker"]
+        self.assertEqual(answers, [{"type": "speaker", "on": True, "state": "open", "detail": "Test Phone"},
+                                   {"type": "speaker", "on": False, "state": "closed", "detail": "Test Phone"}])
+        b.detach()
+
+    async def test_a_slow_speaker_never_holds_up_an_event(self):
+        spk = FakeSpeaker()
+        spk.hold = asyncio.Event()
+        b, servers = make(speaker=spk)
+        await b.start_radio()
+        b.attach(FakeTab())
+        await b.handle_message(json.dumps({"type": "speaker", "on": True, "reason": ""}))
+        await b.handle_message(json.dumps({"type": "notify", "ch": 4, "data": base64.b64encode(b"sos").decode()}))
+        self.assertEqual(servers[0].sent, [("96b07104-79ac-407f-88a5-23fae7871e06", b"sos")])  # while open() waits
+        spk.hold.set()
+        await b.speaker_idle()
+        self.assertTrue(spk.is_open)
+        b.detach()
+        await b.speaker_idle()
+
+    async def test_speaker_closes_when_the_tab_goes_or_the_radio_stops(self):
+        spk = FakeSpeaker()
+        b, _ = make(speaker=spk)
+        await b.start_radio()
+        b.attach(FakeTab())
+        await b.handle_message(json.dumps({"type": "speaker", "on": True}))
+        await b.speaker_idle()
+        b.detach()                                          # page reloaded: the new pendant starts with it off
+        await b.speaker_idle()
+        self.assertEqual(spk.calls, ["open", "close"])
+        b.attach(FakeTab())
+        await b.handle_message(json.dumps({"type": "speaker", "on": True}))
+        await b.speaker_idle()
+        await b.stop_radio()                                # pendant switched off
+        await b.speaker_idle()
+        self.assertEqual(spk.calls, ["open", "close", "open", "close"])
+        b.detach()
+        await b.speaker_idle()
+        self.assertEqual(len(spk.calls), 4)                 # already closed: nothing more
+
+    async def test_no_speaker_answers_unsupported(self):
+        b, _ = make()                                       # default: macOS/Linux or --speaker off
+        await b.start_radio()
+        tab = FakeTab()
+        b.attach(tab)
+        await b.handle_message(json.dumps({"type": "speaker", "on": True}))
+        await b.handle_message(json.dumps({"type": "speaker", "on": "yes"}))   # malformed: ignored
+        await b.speaker_idle()
+        await settle()
+        self.assertEqual(tab.got[0]["speaker"], "none")
+        answers = [m for m in tab.got if m["type"] == "speaker"]
+        self.assertEqual(len(answers), 1)
+        self.assertEqual((answers[0]["on"], answers[0]["state"]), (False, "unsupported"))
+        b.detach()
+
+    async def test_bluetooth_off_is_said_plainly(self):
+        class NoProvider(FakeServer):
+            async def add_new_service(self, uuid):
+                raise AttributeError("'NoneType' object has no attribute 'add_advertisement_status_changed'")
+
+        b = bridge_mod.Bridge("Svaraa-SIM", server_factory=NoProvider, enums=lambda: (Prop, Perm))
+        with self.assertRaisesRegex(RuntimeError, "Is Bluetooth on"):
+            await b.start_radio()
+
+    def test_make_speaker_off(self):
+        self.assertEqual(speaker_mod.make_speaker("off", None).kind, "none")
 
     def test_only_local_pages_may_connect(self):
         self.assertTrue(bridge_mod.allowed_origin("http://localhost:5173"))
