@@ -662,6 +662,16 @@ export class PendantSim {
       if (bridge.state === 'closed' && this.real.linked) this.realPhoneGone('bridge connection lost; reconnecting, the phone\'s link comes back with it');
       this.touch();
     };
+    bridge.onSpeaker = (r) => {
+      if (this.bridge !== bridge) return;
+      const title =
+        r.state === 'open' ? `🔈 This computer is now ${r.detail || 'the phone'}'s Bluetooth speaker (A2DP): music plays here`
+        : r.state === 'closed' ? '🔇 This computer stopped being the phone\'s speaker: the phone plays on its own again'
+        : r.state === 'unsupported' ? `Speaker stays on the phone: ${r.detail || 'this bridge has no speaker'}`
+        : `⚠️ Could not make this computer the phone's speaker: ${r.detail}`;
+      this.log({ who: 'pendant', title });
+      this.touch();
+    };
     bridge.connect();
     this.note(`🔵 Real phone mode: connecting to the BLE bridge at ${url}. The virtual phone is off.`);
     this.touch();
@@ -853,16 +863,23 @@ export class PendantSim {
       case 'stop':
         this.audio.stop();
         break;
-      case 'speaker':
+      case 'speaker': {
         // speaker.mode: on the nRF5340 this switches LE Audio media on or off, so the phone streams its music to the
-        // pendant's speaker. This tab is not a Bluetooth speaker, so the music stays on the phone here.
+        // pendant's speaker. In real-phone mode the bridge can make this computer the phone's Bluetooth speaker
+        // (Windows A2DP sink, WB-046); otherwise the music stays on the phone.
+        const on = e.id === 'on';
+        const laptop = this.phoneMode === 'ble' && this.bridge?.info?.speaker === 'a2dp';
         this.log({
           who: 'pendant',
-          title: e.id === 'on'
-            ? '🔈 Speaker mode on: the phone may stream music here (LE Audio on hardware; this tab keeps it on the phone)'
+          title: on
+            ? laptop
+              ? '🔈 Speaker mode on: making this computer the phone\'s Bluetooth speaker (A2DP stand-in for LE Audio)…'
+              : '🔈 Speaker mode on: the phone may stream music here (LE Audio on hardware; this tab keeps it on the phone)'
             : `🔇 Speaker mode off (${e.text})`,
         });
+        if (this.phoneMode === 'ble') this.bridge?.speaker(on, on ? '' : e.text);
         break;
+      }
       case 'buzzer':
         this.audio.setBuzzer(e.id === 'on');
         break;

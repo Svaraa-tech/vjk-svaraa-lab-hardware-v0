@@ -311,7 +311,9 @@ it**, so calls, notifications and other sounds stay on the phone the rest of the
 - Accepting stops a bhajan playing from flash. Speaker mode is not a bhajan: no `recite.session` event.
 
 The simulators (Lab tab, host tests) accept `speaker.mode` like the nRF5340 but are not Bluetooth speakers, so the music
-stays on the phone there. How a phone reacts when Media stops being available mid-song (pause, move to the phone's
+stays on the phone there. Exception for bench tests: on Windows the BLE bridge makes the laptop the phone's classic
+Bluetooth (A2DP) speaker while speaker mode is on (WB-046, `services/ble_bridge/README.md`); A2DP is not LE Audio and
+proves nothing about the points below. How a phone reacts when Media stops being available mid-song (pause, move to the phone's
 speaker) is **to be measured** on the nRF5340 Audio DK with real phones.
 
 ## 7. STATUS (8 bytes, read + notify on change)

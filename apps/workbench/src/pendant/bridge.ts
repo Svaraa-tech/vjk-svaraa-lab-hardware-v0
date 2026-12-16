@@ -7,7 +7,10 @@ export const BRIDGE_PROTOCOL = 1;
 export const DEFAULT_BRIDGE_URL = 'ws://127.0.0.1:8765';
 
 export type BridgeState = 'connecting' | 'open' | 'closed';
-export type BridgeInfo = { name: string; platform: string; pair: boolean; protocol: number };
+/** speaker: "a2dp" = this computer becomes the phone's Bluetooth speaker in speaker mode (Windows); "none" = it can't. */
+export type BridgeInfo = { name: string; platform: string; pair: boolean; protocol: number; speaker: 'a2dp' | 'none' };
+/** The bridge's answer to a speaker change (WB-046). */
+export type SpeakerResult = { on: boolean; state: 'open' | 'closed' | 'unsupported' | 'error'; detail: string };
 
 /** Waits between reconnect attempts after the bridge connection drops (it reconnects until close() is called). */
 export const RECONNECT_MS = [500, 1000, 2000, 5000];
@@ -37,6 +40,8 @@ export class BleBridgeClient {
   /** The phone wrote a characteristic (1..7). */
   onWrite?: (ch: number, data: Uint8Array) => void;
   onChange?: () => void;
+  /** The bridge opened or closed this computer as the phone's speaker, or could not. */
+  onSpeaker?: (r: SpeakerResult) => void;
   private ws: SocketLike | null = null;
   private closedByUs = false;
   /** Reconnect attempts since the connection was last open. */
@@ -97,6 +102,11 @@ export class BleBridgeClient {
     this.sendJson({ type: 'radio', on });
   }
 
+  /** Speaker mode changed in the pendant core: the bridge makes this computer the phone's speaker, or stops. */
+  speaker(on: boolean, reason: string) {
+    this.sendJson({ type: 'speaker', on, reason });
+  }
+
   private scheduleReconnect() {
     clearTimeout(this.retry);
     const wait = RECONNECT_MS[Math.min(this.attempts, RECONNECT_MS.length - 1)];
@@ -123,14 +133,18 @@ export class BleBridgeClient {
   }
 
   private onMessage(text: string) {
-    let msg: { type?: string; ch?: number; data?: string; on?: boolean; error?: string } & Partial<BridgeInfo>;
+    let msg: { type?: string; ch?: number; data?: string; on?: boolean; error?: string; state?: string; detail?: string } &
+      Omit<Partial<BridgeInfo>, 'speaker'> & { speaker?: string };
     try {
       msg = JSON.parse(text);
     } catch {
       return;
     }
     if (msg.type === 'bridge') {
-      this.info = { name: String(msg.name), platform: String(msg.platform), pair: !!msg.pair, protocol: Number(msg.protocol) };
+      this.info = {
+        name: String(msg.name), platform: String(msg.platform), pair: !!msg.pair, protocol: Number(msg.protocol),
+        speaker: msg.speaker === 'a2dp' ? 'a2dp' : 'none', // an older bridge does not say: it has no speaker
+      };
       if (this.info.protocol !== BRIDGE_PROTOCOL) this.error = `Bridge speaks protocol ${this.info.protocol}; this page expects ${BRIDGE_PROTOCOL}. Update one of them.`;
       this.onChange?.();
     } else if (msg.type === 'radio') {
@@ -139,6 +153,9 @@ export class BleBridgeClient {
       this.onChange?.();
     } else if (msg.type === 'write' && typeof msg.ch === 'number' && typeof msg.data === 'string') {
       this.onWrite?.(msg.ch, fromB64(msg.data));
+    } else if (msg.type === 'speaker' && typeof msg.on === 'boolean') {
+      const state = (['open', 'closed', 'unsupported', 'error'] as const).find((s) => s === msg.state) ?? 'error';
+      this.onSpeaker?.({ on: msg.on, state, detail: String(msg.detail ?? '') });
     }
   }
 

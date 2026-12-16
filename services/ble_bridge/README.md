@@ -18,7 +18,9 @@ events, STATUS, reminder and content replies. The spec and byte-exact test vecto
 
 - A computer with Bluetooth LE that can act as a **peripheral**: any recent Mac; Windows 10/11 with a
   built-in adapter (most Intel/Realtek adapters can; some USB dongles can't); Linux with BlueZ ≥ 5.50.
-- Python 3.11 or newer.
+- Python 3.11 or newer on macOS and Linux. **Windows: Python 3.11 exactly** (bless 0.2.6 needs `bleak-winrt`, which
+  has no build for 3.12+; with a newer Python, pip stops at `bleak-winrt`). Install it with
+  `winget install Python.Python.3.11`. Windows also needs Git on the PATH (pip fetches `pysetupdi` from GitHub).
 - Node 22 (for the workbench).
 - The phone app built as a development build (react-native-ble-plx does not run in Expo Go).
 
@@ -26,7 +28,7 @@ events, STATUS, reminder and content replies. The spec and byte-exact test vecto
 
 ```bash
 # 1. once
-python -m venv services/ble_bridge/.venv
+python -m venv services/ble_bridge/.venv                                                   # Windows: py -3.11 -m venv ...
 services/ble_bridge/.venv/bin/pip install -r services/ble_bridge/requirements.txt        # Windows: .venv\Scripts\pip
 
 # 2. the radio
@@ -57,6 +59,37 @@ pendant will), `--allow-origin REGEX` (let a non-local page, e.g. the GitHub Pag
 
 Until the app sends `event.receipt`, the pendant resends unconfirmed events every 20 s — that is the
 protocol working, not a bug.
+
+## This laptop as the pendant's speaker (Windows, WB-046)
+
+On the nRF5340 the pendant is an LE Audio speaker that accepts the phone's music only in **speaker mode**
+(contract §6.5). Windows cannot be an LE Audio speaker, but it can be a classic Bluetooth (**A2DP**) speaker. On
+Windows the bridge does that by itself, driven by the pendant core:
+
+- speaker mode on (the app's `speaker.mode {on: true}`) → the bridge opens this laptop as the phone's speaker;
+- speaker mode off for any reason → the bridge closes it, and the phone stops playing here. That includes the app
+  turning it off and the pendant taking the speaker back: SOS, fall check, reminder, wake word, a tap, a bhajan,
+  power off, link lost. Also when the Lab tab is reloaded or closed, and when the radio stops.
+
+Set up once:
+
+1. Turn Bluetooth on and **pair the phone with the laptop** (Settings → Bluetooth & devices → Add device). This is a
+   separate pairing from the app's BLE link.
+2. `services\ble_bridge\.venv\Scripts\python services\ble_bridge\bridge.py --list-speaker-devices` should print the
+   phone's name. If several are listed, start the bridge with `--speaker-device "<part of the phone's name>"`.
+3. Start the bridge as usual. Its log says `speaker: in speaker mode this computer becomes the phone's Bluetooth
+   speaker (A2DP)`, and the Lab's bridge line says "speaker mode plays on this computer".
+
+You don't need a "Bluetooth Audio Receiver" app from the Store: the bridge does the same thing, at the right moments.
+`--speaker off` turns it off. On macOS and Linux the bridge answers "unsupported" and the music stays on the phone.
+
+What this does **not** simulate (A2DP is not LE Audio):
+
+- One pairing for both links: here, the audio link is a separate classic pairing.
+- Media-only routing: while open, the laptop gets **all** the phone's media, not only Svaraa's music.
+- LC3, its latency and timing; the pendant's own sounds mixed with the music; the pendant's battery and range.
+- What Android does when the speaker goes away mid-song (pause, or move to the phone's speaker) depends on the phone
+  and player. Write down what you see, but it does not predict LE Audio behaviour.
 
 ## Platform notes
 
