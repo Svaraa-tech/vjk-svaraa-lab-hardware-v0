@@ -1,0 +1,43 @@
+# Svaraa pendant module (firmware/ncs/svaraa_pendant).
+
+config SVARAA_PENDANT
+	bool "Svaraa pendant core and GATT service"
+	depends on BT_PERIPHERAL
+	depends on CPP
+	help
+	  Runs the Svaraa pendant core (firmware/pendant) and exposes the Svaraa GATT service
+	  (contracts/pendant_ble_v2.md): AUDIO_TX/RX, CONTROL, EVENT, COMMAND, STATUS and CONTENT.
+	  Every characteristic requires an encrypted link, so the phone bonds on first use.
+	  Needs a full C++ library (CONFIG_REQUIRES_FULL_LIBCPP=y) and a heap for it.
+
+if SVARAA_PENDANT
+
+config SVARAA_PENDANT_LE_AUDIO_SPEAKER
+	bool "Speaker mode: switch LE Audio media on and off"
+	default y
+	depends on BT_PACS
+	help
+	  speaker.mode from the phone sets the PACS available sink contexts: Media while the app
+	  plays music, none otherwise, so only music is routed to the pendant (contract §6.5).
+	  Without it, speaker.mode is answered "unsupported".
+
+config SVARAA_PENDANT_FLASH_MB
+	int "Flash size reported by the pendant core (MB)"
+	default 8
+	help
+	  Size of the external QSPI NOR the core plans its partitions for (nRF5340 DK: 8 MB).
+	  This prototype keeps reminder clips in RAM; library tracks are only hashed, not kept.
+
+config SVARAA_PENDANT_STACK_SIZE
+	int "Stack size of the pendant thread"
+	default 8192
+
+config SVARAA_PENDANT_PRIORITY
+	int "Priority of the pendant thread"
+	default 7
+
+config SVARAA_PENDANT_START_DELAY_MS
+	int "Start the pendant thread after this many ms (lets the audio app enable Bluetooth first)"
+	default 2000
+
+endif # SVARAA_PENDANT

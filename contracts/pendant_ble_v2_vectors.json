@@ -40,6 +40,7 @@
     "timeKnown": false,
     "playing": false,
     "transferring": false,
+    "speaker": false,
     "phase": "ready",
     "mode": "live",
     "outboxPending": 0,
@@ -195,6 +196,7 @@
     "timeKnown": true,
     "playing": false,
     "transferring": false,
+    "speaker": false,
     "phase": "ready",
     "mode": "live",
     "outboxPending": 1,
@@ -235,6 +237,7 @@
     "timeKnown": true,
     "playing": false,
     "transferring": false,
+    "speaker": false,
     "phase": "ready",
     "mode": "live",
     "outboxPending": 0,
@@ -269,6 +272,7 @@
     "timeKnown": true,
     "playing": false,
     "transferring": false,
+    "speaker": false,
     "phase": "ready",
     "mode": "live",
     "outboxPending": 0,
@@ -388,6 +392,7 @@
     "timeKnown": true,
     "playing": false,
     "transferring": true,
+    "speaker": false,
     "phase": "ready",
     "mode": "live",
     "outboxPending": 0,
@@ -538,6 +543,7 @@
     "timeKnown": true,
     "playing": false,
     "transferring": false,
+    "speaker": false,
     "phase": "ready",
     "mode": "live",
     "outboxPending": 0,
@@ -546,12 +552,124 @@
    }
   },
   {
+   "name": "phone sends speaker.mode",
+   "direction": "phone_to_pendant",
+   "characteristic": "COMMAND",
+   "input": {
+    "code": 19,
+    "body": {
+     "on": true
+    }
+   },
+   "cbor_hex": "a2011302a1626f6ef5",
+   "packets": [
+    "02040500000109007bf1a2011302a1626f6ef5"
+   ]
+  },
+  {
+   "name": "after speaker.mode on: STATUS",
+   "direction": "pendant_to_phone",
+   "characteristic": "STATUS",
+   "packets": [
+    "01ff480000000000"
+   ],
+   "expect": {
+    "battery": null,
+    "charging": false,
+    "privacy": false,
+    "lowBattery": false,
+    "timeKnown": true,
+    "playing": false,
+    "transferring": false,
+    "speaker": true,
+    "phase": "ready",
+    "mode": "live",
+    "outboxPending": 0,
+    "voice": "idle",
+    "power": "active"
+   }
+  },
+  {
+   "name": "after speaker.mode on: REPLY speaker.state",
+   "direction": "pendant_to_phone",
+   "characteristic": "EVENT",
+   "frame_kind": 3,
+   "packets": [
+    "02030600000116009674a2010302a2626f6ef566726561736f6e6570686f6e65"
+   ],
+   "cbor_hex": "a2010302a2626f6ef566726561736f6e6570686f6e65",
+   "expect": {
+    "code": 3,
+    "name": "speaker.state",
+    "body": {
+     "on": true,
+     "reason": "phone"
+    }
+   }
+  },
+  {
+   "name": "phone sends speaker.mode",
+   "direction": "phone_to_pendant",
+   "characteristic": "COMMAND",
+   "input": {
+    "code": 19,
+    "body": {
+     "on": false
+    }
+   },
+   "cbor_hex": "a2011302a1626f6ef4",
+   "packets": [
+    "02040600000109005ae1a2011302a1626f6ef4"
+   ]
+  },
+  {
+   "name": "after speaker.mode off: STATUS",
+   "direction": "pendant_to_phone",
+   "characteristic": "STATUS",
+   "packets": [
+    "01ff080000000000"
+   ],
+   "expect": {
+    "battery": null,
+    "charging": false,
+    "privacy": false,
+    "lowBattery": false,
+    "timeKnown": true,
+    "playing": false,
+    "transferring": false,
+    "speaker": false,
+    "phase": "ready",
+    "mode": "live",
+    "outboxPending": 0,
+    "voice": "idle",
+    "power": "active"
+   }
+  },
+  {
+   "name": "after speaker.mode off: REPLY speaker.state",
+   "direction": "pendant_to_phone",
+   "characteristic": "EVENT",
+   "frame_kind": 3,
+   "packets": [
+    "0203070000011600f70fa2010302a2626f6ef466726561736f6e6570686f6e65"
+   ],
+   "cbor_hex": "a2010302a2626f6ef466726561736f6e6570686f6e65",
+   "expect": {
+    "code": 3,
+    "name": "speaker.state",
+    "body": {
+     "on": false,
+     "reason": "phone"
+    }
+   }
+  },
+  {
    "name": "hold 4 s: EVENT sos.created",
    "direction": "pendant_to_phone",
    "characteristic": "EVENT",
    "packets": [
-    "020106000002e90060e6ac0163312e31025077cbc4a133c240f693fcd6513d02befe036f7376702d766563746f722d30303031045063cbe1e459324dd7844c3cd7f43c661c050206000701081b000001a1fd1ea280091916800a5073d33b666a1e41dabfdabe86cbbeaa110bf60ca467747269676765726d6d616e75616c5f627574746f6e686c6f636174696f6ea766736f75726365646e6f6e656576616c6964f4686c61746974756465f6696c6f6e676974756465",
-    "020106000102e90060e6f66a61636375726163795f6df6666669785f6174f6666167655f6d73f66f626174746572795f70657263656e74f66d6d6f64656c5f76657273696f6ef6"
+    "020108000002e90060e6ac0163312e31025077cbc4a133c240f693fcd6513d02befe036f7376702d766563746f722d30303031045063cbe1e459324dd7844c3cd7f43c661c050206000701081b000001a1fd1ea280091916800a5073d33b666a1e41dabfdabe86cbbeaa110bf60ca467747269676765726d6d616e75616c5f627574746f6e686c6f636174696f6ea766736f75726365646e6f6e656576616c6964f4686c61746974756465f6696c6f6e676974756465",
+    "020108000102e90060e6f66a61636375726163795f6df6666669785f6174f6666167655f6d73f66f626174746572795f70657263656e74f66d6d6f64656c5f76657273696f6ef6"
    ],
    "cbor_hex": "ac0163312e31025077cbc4a133c240f693fcd6513d02befe036f7376702d766563746f722d30303031045063cbe1e459324dd7844c3cd7f43c661c050206000701081b000001a1fd1ea280091916800a5073d33b666a1e41dabfdabe86cbbeaa110bf60ca467747269676765726d6d616e75616c5f627574746f6e686c6f636174696f6ea766736f75726365646e6f6e656576616c6964f4686c61746974756465f6696c6f6e676974756465f66a61636375726163795f6df6666669785f6174f6666167655f6d73f66f626174746572795f70657263656e74f66d6d6f64656c5f76657273696f6ef6",
    "cbor_bytes": 233,
@@ -598,6 +716,7 @@
     "timeKnown": true,
     "playing": false,
     "transferring": false,
+    "speaker": false,
     "phase": "pending",
     "mode": "live",
     "outboxPending": 1,
@@ -620,7 +739,7 @@
    },
    "cbor_hex": "a2010202a263696473815077cbc4a133c240f693fcd6513d02befe656c6576656c66736572766572",
    "packets": [
-    "020405000001280022dba2010202a263696473815077cbc4a133c240f693fcd6513d02befe656c6576656c66736572766572"
+    "020407000001280022dba2010202a263696473815077cbc4a133c240f693fcd6513d02befe656c6576656c66736572766572"
    ]
   },
   {
@@ -639,7 +758,7 @@
    },
    "cbor_hex": "a3010302a46b696e636964656e745f69645073d33b666a1e41dabfdabe86cbbeaa116570686173656f7365727665725f6163636570746564687265766973696f6e016262796d5376617261612073657276657203782973696d2d656432353531393a6c61622d6f6e6c792d6e6f742d612d7265616c2d7369676e6174757265",
    "packets": [
-    "0202060000017f003c64a3010302a46b696e636964656e745f69645073d33b666a1e41dabfdabe86cbbeaa116570686173656f7365727665725f6163636570746564687265766973696f6e016262796d5376617261612073657276657203782973696d2d656432353531393a6c61622d6f6e6c792d6e6f742d612d7265616c2d7369676e6174757265"
+    "0202080000017f003c64a3010302a46b696e636964656e745f69645073d33b666a1e41dabfdabe86cbbeaa116570686173656f7365727665725f6163636570746564687265766973696f6e016262796d5376617261612073657276657203782973696d2d656432353531393a6c61622d6f6e6c792d6e6f742d612d7265616c2d7369676e6174757265"
    ]
   },
   {
@@ -657,6 +776,7 @@
     "timeKnown": true,
     "playing": false,
     "transferring": false,
+    "speaker": false,
     "phase": "pending",
     "mode": "live",
     "outboxPending": 0,
@@ -679,6 +799,7 @@
     "timeKnown": true,
     "playing": false,
     "transferring": false,
+    "speaker": false,
     "phase": "server_accepted",
     "mode": "live",
     "outboxPending": 0,
@@ -691,8 +812,8 @@
    "direction": "pendant_to_phone",
    "characteristic": "EVENT",
    "packets": [
-    "020106000002e90060e6ac0163312e31025077cbc4a133c240f693fcd6513d02befe036f7376702d766563746f722d30303031045063cbe1e459324dd7844c3cd7f43c661c050206000701081b000001a1fd1ea280091916800a5073d33b666a1e41dabfdabe86cbbeaa110bf60ca467747269676765726d6d616e75616c5f627574746f6e686c6f636174696f6ea766736f75726365646e6f6e656576616c6964f4686c61746974756465f6696c6f6e676974756465",
-    "020106000102e90060e6f66a61636375726163795e6df6666669785f6174f6666167655f6d73f66f626174746572795f70657263656e74f66d6d6f64656c5f76657273696f6ef6"
+    "020108000002e90060e6ac0163312e31025077cbc4a133c240f693fcd6513d02befe036f7376702d766563746f722d30303031045063cbe1e459324dd7844c3cd7f43c661c050206000701081b000001a1fd1ea280091916800a5073d33b666a1e41dabfdabe86cbbeaa110bf60ca467747269676765726d6d616e75616c5f627574746f6e686c6f636174696f6ea766736f75726365646e6f6e656576616c6964f4686c61746974756465f6696c6f6e676974756465",
+    "020108000102e90060e6f66a61636375726163795e6df6666669785f6174f6666167655f6d73f66f626174746572795f70657263656e74f66d6d6f64656c5f76657273696f6ef6"
    ],
    "expect": {
     "error": "crc/length mismatch — drop it; the pendant re-sends in 20 s"

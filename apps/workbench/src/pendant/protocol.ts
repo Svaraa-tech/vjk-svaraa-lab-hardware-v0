@@ -71,6 +71,7 @@ export const Cmd = {
   NOTE_DELETE: 16,
   POWER_OFF: 17,
   CONTENT_LIST: 18,
+  SPEAKER_MODE: 19,
 } as const;
 export const CMD_NAME: Record<number, string> = {
   1: 'time.sync',
@@ -91,6 +92,7 @@ export const CMD_NAME: Record<number, string> = {
   16: 'note.delete',
   17: 'power.off',
   18: 'content.list',
+  19: 'speaker.mode',
 };
 
 // ---------------------------------------------------------------- framing (EVENT / COMMAND)
@@ -243,14 +245,15 @@ export function encodeCommand(code: number, body: Record<string, unknown>, signa
 
 // ---------------------------------------------------------------- replies + CONTENT
 
-/** REPLY payload = CBOR {1: code, 2: body}. 1 = content.result, 2 = content.inventory. */
+/** REPLY payload = CBOR {1: code, 2: body}. 1 = content.result, 2 = content.inventory, 3 = speaker.state. */
 export type ReplyMsg = { code: number; name: string; body: Record<string, unknown> };
 export function decodeReply(cbor: Uint8Array): ReplyMsg {
   const m = decodeCbor(cbor);
   if (!(m instanceof Map)) throw new Error('reply: not a map');
   const code = Number(m.get(1));
   const body = (plain(m.get(2) ?? new Map()) ?? {}) as Record<string, unknown>;
-  return { code, name: code === 1 ? 'content.result' : code === 2 ? 'content.inventory' : `reply.${code}`, body };
+  const name = code === 1 ? 'content.result' : code === 2 ? 'content.inventory' : code === 3 ? 'speaker.state' : `reply.${code}`;
+  return { code, name, body };
 }
 
 /** CONTENT packet: [transfer_id u16 LE][offset u32 LE][bytes]. Phone writes (downloads) and pendant notifies (uploads). */
@@ -289,6 +292,8 @@ export type PendantStatusV2 = {
   timeKnown: boolean;
   playing: boolean;
   transferring: boolean;
+  /** Speaker mode: the phone may stream music to the pendant (LE Audio, media only). */
+  speaker: boolean;
   phase: string;
   mode: 'live' | 'drill';
   outboxPending: number;
@@ -306,6 +311,7 @@ export function decodeStatus(b: Uint8Array): PendantStatusV2 {
     timeKnown: !!(b[2] & 8),
     playing: !!(b[2] & 16),
     transferring: !!(b[2] & 32),
+    speaker: !!(b[2] & 64),
     phase: PHASES[b[3]] ?? `phase_${b[3]}`,
     mode: b[4] === 1 ? 'drill' : 'live',
     outboxPending: b[5],

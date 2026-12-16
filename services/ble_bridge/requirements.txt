@@ -1,2 +1,4 @@
-bless>=0.2.6
+# Pinned: newer bless (0.3+) changed its GATT flag types, and bless 0.2.6 imports a bleak module that bleak 1.x moved.
+bless==0.2.6
+bleak==0.22.3
 websockets>=13.0

@@ -1,0 +1,5 @@
+# Zephyr module: added to an nRF Connect SDK build with -DEXTRA_ZEPHYR_MODULES=<this folder>.
+name: svaraa_pendant
+build:
+  cmake: .
+  kconfig: Kconfig

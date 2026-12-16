@@ -96,7 +96,8 @@ def _bless_server(name: str, loop: asyncio.AbstractEventLoop) -> Any:
     try:
         from bless import BlessServer
     except ImportError as e:
-        raise SystemExit("the bridge needs 'bless': pip install -r services/ble_bridge/requirements.txt") from e
+        # Say why: bless may be installed but fail to import (e.g. a bleak or pyobjc version it does not support).
+        raise SystemExit(f"the bridge needs 'bless' ({e}): pip install -r services/ble_bridge/requirements.txt") from e
     return BlessServer(name=name, loop=loop)
 
 

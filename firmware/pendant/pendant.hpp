@@ -48,11 +48,11 @@ enum class Cmd : uint8_t {
   TimeSync = 1, EventReceipt = 2, SosUpdate = 3, ReminderSchedule = 4, RecitePlay = 5,
   ReciteStop = 6, Settings = 7, FindPendant = 8, DrillStart = 9, VoiceSos = 10, ReminderRespond = 11,
   ContentBegin = 12, ContentCommit = 13, ContentDelete = 14, NoteFetch = 15, NoteDelete = 16,
-  PowerOffCmd = 17, ContentList = 18,
+  PowerOffCmd = 17, ContentList = 18, SpeakerMode = 19,
 };
 
 // Replies (frame kind 3 on EVENT): CBOR {1: code, 2: body}.
-enum class Reply : uint8_t { ContentResult = 1, Inventory = 2 };
+enum class Reply : uint8_t { ContentResult = 1, Inventory = 2, SpeakerState = 3 };
 
 struct Packet { uint8_t channel; std::vector<uint8_t> data; };
 struct Rgb { uint8_t r, g, b; };
@@ -113,6 +113,9 @@ class Pendant {
   // Simulator only (no audio fed): the wearer finished speaking.
   void voice_end(uint16_t frames, uint64_t now);
   void tick(uint64_t now);
+  // The platform can act as a Bluetooth LE Audio speaker (nRF5340 with the LE Audio stack). Without it,
+  // speaker.mode is answered "unsupported" and the phone keeps music on its own speaker.
+  void set_le_audio(bool capable) { le_audio_ = capable; }
 
   // ---- outputs ----
   std::vector<Packet> take_packets();
@@ -132,6 +135,8 @@ class Pendant {
     return it && it->complete && it->part == Part::ReminderClips ? &it->data : nullptr;
   }
   Power power() const { return power_; }
+  /** Speaker mode: the phone may stream music (LE Audio, media only) to the pendant's speaker. */
+  bool speaker_on() const { return speaker_; }
   bool linked() const { return connected_ && link_ready_; }
   const char* voice_state() const;
   static std::string uuid_str(const Uuid& u);
@@ -146,6 +151,9 @@ class Pendant {
   void ring(Reminder& r, uint64_t now);
   void respond_reminder(Reminder& r, const char* response, const char* via, uint64_t now);
   void stop_recite(const char* reason, uint64_t now);
+  void set_speaker(bool on, const char* reason);
+  void speaker_reply(const char* reason);
+  void revoke_speaker(const char* reason);  // the pendant needs its speaker back: tell the phone
   void play_track(const Track& t, uint64_t now);
   void talk(uint64_t now);
   void open_mic(uint64_t now, uint64_t delay_ms, const char* why);
@@ -244,6 +252,11 @@ class Pendant {
   struct Upload { uint16_t tid; std::string id; uint32_t offset; };
   std::vector<Download> downloads_;
   std::vector<Upload> uploads_;
+
+  // Speaker mode (contract §5 speaker.mode): the phone's music may use the pendant's speaker. Off by default and
+  // after every link loss; the pendant takes the speaker back for SOS, a fall check, a reminder, voice and gestures.
+  bool le_audio_ = false;
+  bool speaker_ = false;
 
   bool playing_ = false;
   bool paused_for_reminder_ = false;
